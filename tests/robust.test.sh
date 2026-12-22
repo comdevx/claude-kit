@@ -18,18 +18,12 @@ for mode in $MODES; do
     PAYLOAD='garbage'; run_hook $mode "$H/${c%%:*}" ${c#*:}
     assert_empty "[$mode] $c silent on garbage" "$OUT"
   done
-  # the cursor scripts too
-  for s in record-edit.sh record-shell.sh session-context.sh stop-gate.sh; do
-    PAYLOAD='garbage'; run_hook $mode "$KIT/cursor/hooks/$s"
-    assert_eq "[$mode] cursor $s rc=0 on garbage" 0 "$RC"
-    valid_json "$OUT" && pass "[$mode] cursor $s output JSON on garbage" || fail "[$mode] cursor $s output JSON on garbage" "$OUT"
-  done
 done
 # no script may hardcode an owner path
-bad=$(grep -rnE '/Us''ers/|/home/[a-z]+/|~/\.claude/|\$HOME/\.claude/' "$REPO/hooks" "$REPO/cursor" 2>/dev/null | grep -v 'CLAUDE_CONFIG_DIR' | grep -v '^[^:]*:[0-9]*:#' | head -3)
+bad=$(grep -rnE '/Us''ers/|/home/[a-z]+/|~/\.claude/|\$HOME/\.claude/' "$REPO/hooks" 2>/dev/null | grep -v 'CLAUDE_CONFIG_DIR' | grep -v '^[^:]*:[0-9]*:#' | head -3)
 assert_empty "no hardcoded owner paths" "$bad"
 # every script parses under the running bash
-for f in "$REPO"/hooks/*.sh "$REPO"/cursor/hooks/*.sh; do
+for f in "$REPO"/hooks/*.sh; do
   "$BASH_BIN" -n "$f" 2>/dev/null && pass "syntax $(basename "$f")" || fail "syntax $(basename "$f")" "bash -n failed"
 done
 finish

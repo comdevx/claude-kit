@@ -3,8 +3,7 @@
 F="$REPO/hooks/settings.fragment.json"
 if [ -z "$REAL_JQ" ]; then echo "SKIP fragment tests need jq"; finish; exit $?; fi
 "$REAL_JQ" -e . "$F" >/dev/null 2>&1 && pass "settings.fragment.json valid JSON" || fail "settings.fragment.json valid JSON" "invalid"
-"$REAL_JQ" -e . "$REPO/cursor/hooks.json" >/dev/null 2>&1 && pass "cursor/hooks.json valid JSON" || fail "cursor/hooks.json valid JSON" "invalid"
-cmds=$("$REAL_JQ" -r '.. | objects | select(has("command")) | .command' "$F" "$REPO/cursor/hooks.json")
+cmds=$("$REAL_JQ" -r '.. | objects | select(has("command")) | .command' "$F")
 n=0
 while IFS= read -r c; do
   [ -n "$c" ] || continue

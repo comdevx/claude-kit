@@ -1,6 +1,6 @@
 #!/bin/bash
 # Regression tests for the third verifier round (B): manifest robustness - newline paths, narrowed
-# special roots, filtered profile list in cleanup, preflight backup dirs (incl. ~/.cursor), merging a
+# special roots, filtered profile list in cleanup, preflight backup dirs, merging a
 # declined leftover kit home, recording kit content found in place, identity messages for null keys.
 . "$(dirname "${BASH_SOURCE[0]}")/helpers.sh"
 . "$(dirname "${BASH_SOURCE[0]}")/installer-lib.sh"
@@ -41,12 +41,7 @@ RUN_CWD="$H" run_inst --uninstall --yes
 assert_eq "B3 relative recorded profile: its CLAUDE.md is not touched" "$c_rel" "$(cksum < "$H/rel/prof/CLAUDE.md")"
 assert_eq "B3 recorded profile with .. segments: its CLAUDE.md is not touched" "$c_rel" "$(cksum < "$H/dots/prof/CLAUDE.md")"
 
-# ---------------------------------------------------------------- B4 preflight backup dirs (incl. ~/.cursor)
-basic_home "b4 home"; mkdir -p "$H/.cursor"; printf '{"version":1}\n' > "$H/.cursor/hooks.json"; printf 'file\n' > "$H/.cursor/.claude-kit-backups"
-before=$(tree "$H")
-run_inst --all --yes
-[ "$RC" -ne 0 ] && pass "B4 ~/.cursor/.claude-kit-backups is a file: refused up front" || fail "B4 cursor backups file" "rc=0"
-assert_tree_same "B4 ~/.cursor backups blocked: nothing changed" "$before" "$(tree "$H")"
+# ---------------------------------------------------------------- B4 preflight backup dirs
 basic_home "b4b home"; mkdir -p "$P/.claude-kit-backups"; chmod 555 "$P/.claude-kit-backups"; before=$(tree "$H")
 if [ -w "$P/.claude-kit-backups" ]; then
   echo "SKIP B4 unwritable .claude-kit-backups: permissions are not enforced here (root or Windows)"
@@ -95,22 +90,6 @@ new_home "b6 home"; mkdir -p "$H/.claude" "$H/.claude-b"
 printf '{"model":null}\n' > "$H/.claude/settings.json"; printf '{}\n' > "$H/.claude-b/settings.json"
 run_inst --all --mode shared --yes
 assert_has "B6 identity message names a key that is null on one side and absent on the other" "$OUT" "keys are not identical to the primary's (model)"
-
-# ---------------------------------------------------------------- round 4 C: ~/.cursor/hooks.json is a symlink (dotfiles)
-basic_home "c4 home"; mkdir -p "$H/.cursor" "$H/dotfiles"
-printf '{\n  "version": 1,\n  "hooks": { "stop": [ { "command": "echo dotfiles" } ] }\n}\n' > "$H/dotfiles/cursor-hooks.json"
-ln -s "$H/dotfiles/cursor-hooks.json" "$H/.cursor/hooks.json"
-orig=$(cksum < "$H/dotfiles/cursor-hooks.json")
-run_inst --all --yes
-assert_eq "C: install merges into the symlink target" 4 "$("$REAL_JQ" '[.hooks[][] | select(.command | contains("/cursor/hooks/"))] | length' "$H/dotfiles/cursor-hooks.json")"
-run_inst --uninstall --yes
-assert_eq "C: uninstall restores the dotfiles target byte-identical" "$orig" "$(cksum < "$H/dotfiles/cursor-hooks.json")"
-[ -L "$H/.cursor/hooks.json" ] && pass "C: ~/.cursor/hooks.json is still a symlink" || fail "C: symlink kept" "replaced"
-basic_home "c4b home"; mkdir -p "$H/.cursor" "$H/dotfiles"; printf '{"version":1}\n' > "$H/dotfiles/h.json"
-ln -s "$H/dotfiles/h.json" "$H/.cursor/hooks.json"; printf 'file\n' > "$H/dotfiles/.claude-kit-backups"; before=$(tree "$H")
-run_inst --all --yes
-[ "$RC" -ne 0 ] && pass "C: preflight checks the backups dir next to the symlink target" || fail "C: preflight target backups" "rc=0"
-assert_tree_same "C: blocked target backups dir: nothing changed" "$before" "$(tree "$H")"
 
 # ---------------------------------------------------------------- round 5 item 5: build without zip, Python 3 named `python`
 PYREAL=$(command -v python3 2>/dev/null)

@@ -13,6 +13,8 @@ What you get:
   "done" claims (a stop gate that passes instantly when no source file changed).
 - **Skills and commands** for verification, test auditing, safe command review, and more. See
   [`skills/MANIFEST.md`](skills/MANIFEST.md) for the full list with sources and licences.
+- **Agents** the rules delegate to: `verifier` (runs the tests and the app and returns PASS or FAIL
+  with evidence), `bug-hunter` and `security-auditor` (read-only code review of risky changes).
 
 The kit never overwrites your own content: it only edits the block between the
 `<!-- claude-kit:begin -->` and `<!-- claude-kit:end -->` markers in `CLAUDE.md`, and only adds
@@ -68,7 +70,7 @@ first write.
 
 The kit files go to `~/.claude-kit` (`%USERPROFILE%\.claude-kit` on Windows), outside every profile.
 Each profile only gets a small managed block in `CLAUDE.md`, the kit hook entries in `settings.json`
-and links to the kit skills and commands. Every file the installer changes is backed up first
+and links to the kit skills, commands and agents. Every file the installer changes is backed up first
 (`<profile>/.claude-kit-backups/<timestamp>/`), written to a temp file and then renamed into place.
 Running the installer again is safe: the result is byte-identical and nothing is duplicated.
 
@@ -85,8 +87,6 @@ Without a terminal you must pass `--profile` or `--all`, otherwise it prints the
 | `--primary <dir>` | Shared mode: the profile the others link to. Default `~/.claude` (or the first selected). |
 | `--share config\|config+history` | Shared mode: what is shared. Default `config`. |
 | `--kit-home <dir>` | Where the kit files live. Default `~/.claude-kit` (or `$CLAUDE_KIT_HOME`). |
-| `--no-cursor` | Do not touch Cursor at all (env `CLAUDE_KIT_NO_CURSOR=1`). |
-| `--cursor-dir <dir>` | Use this Cursor config dir instead of `~/.cursor` (env `CLAUDE_KIT_CURSOR_DIR`). |
 | `--no-cli` | Do not link the `claude-kit` CLI anywhere (env `CLAUDE_KIT_NO_CLI=1`). |
 | `--bin-dir <dir>` | Link the `claude-kit` CLI into this dir (env `CLAUDE_KIT_BIN_DIR`); default `~/.local/bin` or `~/bin` when on `PATH`. |
 | `--yes` | Answer yes to every question (installing `jq`, continuing while Claude Code runs, restoring backups on uninstall). |
@@ -97,15 +97,14 @@ Without a terminal you must pass `--profile` or `--all`, otherwise it prints the
 ### Testing / isolated install
 
 To try the kit without touching your real setup, give it its own profile and kit home, and switch off
-the two things that live outside a profile:
+the one thing that lives outside a profile and the kit home, the CLI link:
 
 ```sh
-bash install.sh --profile /tmp/kit-try/.claude --kit-home /tmp/kit-try/kit --no-cursor --no-cli --yes
+bash install.sh --profile /tmp/kit-try/.claude --kit-home /tmp/kit-try/kit --no-cli --yes
 ```
 
-`--no-cursor` leaves `~/.cursor` alone and `--no-cli` creates no `claude-kit` link (or point them
-elsewhere with `--cursor-dir` / `--bin-dir`). `--dry-run` prints every planned change with its absolute
-path next to the `~` form. Uninstall and `claude-kit update` use what the install recorded in
+`--no-cli` creates no `claude-kit` link (or point it elsewhere with `--bin-dir`). `--dry-run` prints
+every planned change with its absolute path next to the `~` form. Uninstall and `claude-kit update` use what the install recorded in
 `<kit home>/state/install.json`, not the flags of the later command, so an isolated install stays
 isolated.
 
@@ -133,9 +132,10 @@ merged only once.
 Two modes:
 
 - **Independent** (default): each selected profile gets its own `CLAUDE.md` block, its own
-  `settings.json` merge and its own links to the kit skills and commands. If you already have a
-  skill or command with the same name as a kit one, yours is kept and the kit one is skipped
-  (reported in the output).
+  `settings.json` merge and its own links to the kit skills, commands and agents. If you already
+  have a skill, command or agent with the same name as a kit one, yours is kept and the kit one is
+  skipped (reported in the output). For agents the `name:` in the file counts too, whatever the file
+  is called.
 - **Shared**: you pick a primary profile, which gets the Independent install. In every other
   selected profile the shared items are replaced by symlinks to the primary's; the replaced
   originals are kept as `<name>.backup` (or `<name>.backup.<timestamp>`). Share levels:
@@ -161,15 +161,8 @@ On Windows, symlinks need **Developer Mode** (Settings > System > For developers
 shell. Without them the installer falls back to directory junctions for folders, makes the
 secondary `CLAUDE.md` a one-line `@<primary>/CLAUDE.md` import, gives the secondary its own
 `settings.json` merge (with a note on enabling Developer Mode for true sharing) and copies the kit
-skills instead of linking them. Hard links are never used. A kit copy you edited is never deleted:
+skills, commands and agents instead of linking them. Hard links are never used. A kit copy you edited is never deleted:
 update and uninstall move it to the profile's `.claude-kit-backups/` and say so.
-
-## Cursor
-
-If `~/.cursor` exists, the kit hooks are also merged into `~/.cursor/hooks.json` (your own Cursor
-hooks are kept). Cursor has no code/non-code detection: its session-start hook injects one capped
-block of rules (at most 10,000 characters) in this order: core rules, platform notes, discipline,
-coding rules, then the tail of your lessons index. Whatever does not fit is cut from the end.
 
 ## Commands
 

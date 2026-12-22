@@ -73,29 +73,5 @@ EOT
   assert_has "[$mode] stop-gate: ALLOW verdict" "$OUT" "verified"
   OUT=$(printf '%s' "$PAYLOAD" | env PATH="$mp" CLAUDE_STOP_GATE_CHILD=1 HOME="$HOME_T" CLAUDE_KIT_STATE="$STATE" "$BASH_BIN" "$H/stop-gate.sh" 2>/dev/null)
   assert_empty "[$mode] stop-gate: child recursion guard" "$OUT"
-
-  # cursor
-  C="$KIT/cursor/hooks"
-  PAYLOAD='{"conversation_id":"cv1","file_path":"/a/x.ts"}'; run_hook $mode "$C/record-edit.sh"
-  assert_eq "[$mode] cursor record-edit prints {}" '{}' "$OUT"
-  PAYLOAD='{"conversation_id":"cv1","command":"npm test","output":"3 passed"}'; run_hook $mode "$C/record-shell.sh"
-  [ -s "$STATE/cursor/cv1.log" ] && pass "[$mode] cursor log written in state dir" || fail "[$mode] cursor log written in state dir" "missing"
-  assert_has "[$mode] cursor log has EDIT and SHELL" "$(cat "$STATE/cursor/cv1.log")" "SHELL"
-  PAYLOAD='{"conversation_id":"cv1","status":"completed","loop_count":0}'
-  OUT=$(printf '%s' "$PAYLOAD" | env PATH="$mp" HOME="$HOME_T" CLAUDE_KIT_STATE="$STATE" "$BASH_BIN" "$C/stop-gate.sh" 2>/dev/null)
-  assert_eq "[$mode] cursor gate ALLOW -> {}" '{}' "$OUT"
-  printf '#!/bin/sh\ncat >/dev/null\necho "DENY: run the tests"\n' > "$FB/claude"
-  PAYLOAD='{"conversation_id":"cv2","status":"completed","loop_count":0}'
-  printf '{"conversation_id":"cv2","file_path":"/a/y.py"}' | env PATH="$mp" HOME="$HOME_T" CLAUDE_KIT_STATE="$STATE" "$BASH_BIN" "$C/record-edit.sh" >/dev/null
-  OUT=$(printf '%s' "$PAYLOAD" | env PATH="$mp" HOME="$HOME_T" CLAUDE_KIT_STATE="$STATE" "$BASH_BIN" "$C/stop-gate.sh" 2>/dev/null)
-  assert_has "[$mode] cursor gate DENY -> followup_message" "$OUT" '"followup_message"'
-  valid_json "$OUT" && pass "[$mode] cursor DENY valid JSON" || fail "[$mode] cursor DENY valid JSON" "$OUT"
-  PAYLOAD='{"conversation_id":"cv2","status":"completed","loop_count":2}'
-  OUT=$(printf '%s' "$PAYLOAD" | env PATH="$mp" HOME="$HOME_T" CLAUDE_KIT_STATE="$STATE" "$BASH_BIN" "$C/stop-gate.sh" 2>/dev/null)
-  assert_eq "[$mode] cursor gate loop guard" '{}' "$OUT"
-  PAYLOAD='{}'; run_hook $mode "$C/session-context.sh"
-  assert_has "[$mode] cursor session-context has rules" "$OUT" "DISC-RULES"
-  assert_has "[$mode] cursor session-context has core" "$OUT" "CORE-RULES"
-  valid_json "$OUT" && pass "[$mode] cursor session-context valid JSON" || fail "[$mode] cursor session-context valid JSON" "$OUT"
 done
 finish

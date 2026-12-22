@@ -1,4 +1,5 @@
 # Task X: [Task Title]
+<!-- Status file: keep under ~8KB. Pointers to plan sections, not their content; finished detail moves to docs/tasks/archive/. -->
 
 ## Description
 [Clear description of what needs to be done]
@@ -7,6 +8,7 @@
 - Why is this task needed?
 - What problem does it solve?
 - Related sprint/feature: [if applicable]
+- Plan: `[path]`, section `[heading]` (pointer only)
 
 ## Acceptance Criteria
 - [ ] Criterion 1

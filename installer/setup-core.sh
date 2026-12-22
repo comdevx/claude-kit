@@ -42,8 +42,6 @@ Without options it shows a menu (read from the terminal). With no terminal you m
   --primary <dir>     Shared mode: the profile the others link to (default ~/.claude or the first)
   --share <level>     Shared mode: config (default) | config+history
   --kit-home <dir>    where the kit files live (default ~/.claude-kit, or $CLAUDE_KIT_HOME)
-  --no-cursor         do not touch Cursor at all            (env CLAUDE_KIT_NO_CURSOR=1)
-  --cursor-dir <dir>  Cursor config dir instead of ~/.cursor (env CLAUDE_KIT_CURSOR_DIR)
   --no-cli            do not link the claude-kit CLI anywhere (env CLAUDE_KIT_NO_CLI=1)
   --bin-dir <dir>     link the claude-kit CLI into this dir  (env CLAUDE_KIT_BIN_DIR)
                       (default: ~/.local/bin or ~/bin when on PATH)
@@ -311,16 +309,6 @@ def strip_groups($m; $prune):
         else . end))
     | if $prune and $n0 > 0 and (.hooks | length) == 0 then del(.hooks) else . end
   else . end;
-def strip_flat($m; $prune):
-  if type == "object" and (.hooks | type) == "object" then
-    (.hooks | length) as $n0
-    | .hooks |= (reduce keys[] as $k (.;
-        if (.[$k] | type) == "array" then
-          (.[$k] | map(select(iskit($m) | not))) as $new
-          | if $prune and ($new | length) == 0 and (.[$k] | length) > 0 then del(.[$k]) else .[$k] = $new end
-        else . end))
-    | if $prune and $n0 > 0 and (.hooks | length) == 0 then del(.hooks) else . end
-  else . end;
 def subst($kh): (.. | strings) |= (split("__KIT_HOME__") | join($kh));
 def add_hooks($frag): .hooks = (reduce ($frag | keys_unsorted[]) as $e ((.hooks // {}); .[$e] = ((.[$e] // []) + $frag[$e])));
 def has_kit_groups($m): [.hooks? // {} | .[]? | arrays | .[] | objects | .hooks? | arrays | .[] | select(iskit($m))] | length > 0;
@@ -331,21 +319,16 @@ def prune_added($o):
        .hooks |= with_entries(select(.key as $k | (((.value | type) == "array") and ((.value | length) == 0) and (($oh | has($k)) | not)) | not))
      else . end)
   | (if type == "object" and .hooks == {} and ($ohas | not) then del(.hooks) else . end);
-def has_kit_flat($m): [.hooks? // {} | .[]? | arrays | .[] | select(iskit($m))] | length > 0;
 '
 
 settings_marks() { # JSON array of substrings that identify kit hook commands
   jq -cn --arg a "/.claude-kit/hooks/" --arg b "$KH_CMD/hooks/" --arg c "$KH/hooks/" '[$a, $b, $c] | unique'
 }
-cursor_marks() {
-  jq -cn --arg a "/.claude-kit/cursor/hooks/" --arg b "$KH_CURSOR/cursor/hooks/" --arg c "$KH/cursor/hooks/" '[$a, $b, $c] | unique'
-}
 
 # ---------------------------------------------------------------- arguments
 YES=0; DRY=0; ALL=0; MODE=""; PRIMARY_ARG=""; SHARE=""; ACTION=install; PROFILE_ARGS=""; KH_ARG=""
-# Isolation (e.g. a test run that must use the real HOME). --no-cursor / --no-cli always win over a
-# --cursor-dir / --bin-dir given in any order or through the environment.
-NO_CURSOR="${CLAUDE_KIT_NO_CURSOR:-}"; CURSOR_DIR_ARG="${CLAUDE_KIT_CURSOR_DIR:-}"
+# Isolation (e.g. a test run that must use the real HOME). --no-cli always wins over a --bin-dir
+# given in any order or through the environment.
 NO_CLI="${CLAUDE_KIT_NO_CLI:-}"; BIN_DIR_ARG="${CLAUDE_KIT_BIN_DIR:-}"
 parse_args() {
   while [ $# -gt 0 ]; do
@@ -361,9 +344,10 @@ parse_args() {
       --share=*) SHARE="${1#*=}" ;;
       --kit-home) [ $# -ge 2 ] || die "--kit-home needs a directory" 2; KH_ARG="$2"; shift ;;
       --kit-home=*) KH_ARG="${1#*=}" ;;
-      --no-cursor) NO_CURSOR=1 ;;
-      --cursor-dir) [ $# -ge 2 ] || die "--cursor-dir needs a directory" 2; CURSOR_DIR_ARG="$2"; shift ;;
-      --cursor-dir=*) CURSOR_DIR_ARG="${1#*=}" ;;
+      # Cursor support was removed. The `claude-kit update` of an older kit replays these recorded
+      # flags into the new installer, so they are accepted and ignored instead of failing the update.
+      --no-cursor|--cursor-dir=*) ;;
+      --cursor-dir) [ $# -ge 2 ] && shift ;;
       --no-cli) NO_CLI=1 ;;
       --bin-dir) [ $# -ge 2 ] || die "--bin-dir needs a directory" 2; BIN_DIR_ARG="$2"; shift ;;
       --bin-dir=*) BIN_DIR_ARG="${1#*=}" ;;
@@ -395,7 +379,6 @@ setup_paths() {
   KH=$(expand_path "$kh") || die "cannot resolve kit home: $kh"
   case "$KH" in *'"'*|*"$NL"*) die "kit home path must not contain quotes or newlines: $KH" ;; esac
   KH_CMD=$(home_form "$KH")            # used in Claude Code hook commands ($HOME stays literal)
-  if real_windows && command -v cygpath >/dev/null 2>&1; then KH_CURSOR=$(cygpath -m "$KH"); else KH_CURSOR="$KH"; fi
   if rel=$(home_rel "$KH"); then KH_IMPORT="~/$rel"; else KH_IMPORT="$KH"; fi
   MANIFEST="$KH/state/install.json"
   TS="$(date +%Y%m%d-%H%M%S)-$$"
@@ -405,8 +388,7 @@ setup_paths() {
   trap 'warn "terminated"; exit 143' TERM
   if real_windows; then export MSYS="${MSYS:+$MSYS }winsymlinks:nativestrict"; fi
   KIT_VERSION="${CLAUDE_KIT_VERSION:-$(cat "$PAYLOAD/VERSION" 2>/dev/null || echo unknown)}"
-  [ "$NO_CURSOR" = 1 ] || NO_CURSOR=""; [ "$NO_CLI" = 1 ] || NO_CLI=""
-  if [ -n "$CURSOR_DIR_ARG" ]; then CURSOR_DIR=$(expand_path "$CURSOR_DIR_ARG") || die "cannot resolve --cursor-dir"; else CURSOR_DIR="$HOME/.cursor"; fi
+  [ "$NO_CLI" = 1 ] || NO_CLI=""
   BIN_DIR=""; if [ -n "$BIN_DIR_ARG" ]; then BIN_DIR=$(expand_path "$BIN_DIR_ARG") || die "cannot resolve --bin-dir"; fi
 }
 
@@ -678,14 +660,14 @@ journal_start() {
     # the declined leftover's records go first: newer records of this run win per path, while the
     # leftover's original backups (the true pre-kit originals) win for originals
     jq -c '{rec: "run", version, kit_home, mode, primary, share, profiles: (.profiles // []),
-            cursor_dirs: (.cursor_dirs // []), bin_dirs: (.bin_dirs // [])},
+            bin_dirs: (.bin_dirs // [])},
            ((.created // [])[] | {rec: "created"} + .), ((.originals // [])[] | {rec: "original"} + .),
            ((.backups // [])[] | {rec: "backup", path: .})' "$LEFTOVER_MANIFEST" >> "$JOURNAL" || die "cannot merge $LEFTOVER_MANIFEST"
   fi
   jq -cn --arg v "$KIT_VERSION" --arg kh "$KH" --arg mode "$MODE" --arg primary "${PRIMARY:-}" --arg share "${SHARE:-}" \
-    --arg nc "$NO_CURSOR" --arg cdir "$( [ "$NO_CURSOR" = 1 ] || [ -z "$CURSOR_DIR_ARG" ] || printf '%s' "$CURSOR_DIR")" --arg ncli "$NO_CLI" --arg bdir "$( [ "$NO_CLI" = 1 ] || printf '%s' "$BIN_DIR")" \
+    --arg ncli "$NO_CLI" --arg bdir "$( [ "$NO_CLI" = 1 ] || printf '%s' "$BIN_DIR")" \
     --arg profiles "$SELECTED" '{rec: "run", version: $v, kit_home: $kh, mode: $mode, primary: $primary, share: $share,
-      no_cursor: ($nc == "1"), cursor_dir: $cdir, no_cli: ($ncli == "1"), bin_dir: $bdir,
+      no_cli: ($ncli == "1"), bin_dir: $bdir,
       profiles: ($profiles | split("\n") | map(select(length > 0)))}' >> "$JOURNAL" || die "cannot write $JOURNAL"
 }
 jrec() { # one JSON object line
@@ -722,7 +704,6 @@ oldest_clean_backup() {
     case "$kind" in
       claude-md) [ "$(block_state "$c")" = none ] || continue ;;
       settings) [ -s "$c" ] && jq -e --argjson m "$(settings_marks)" "$JQ_LIB has_kit_groups(\$m)" "$c" >/dev/null 2>&1 && continue ;;
-      cursor) [ -s "$c" ] && jq -e --argjson m "$(cursor_marks)" "$JQ_LIB has_kit_flat(\$m)" "$c" >/dev/null 2>&1 && continue ;;
     esac
     printf '%s' "$c"; return 0
   done <<EOF
@@ -735,7 +716,6 @@ has_kit_content() { # real-file kind
   case "$2" in
     claude-md) [ "$(block_state "$1")" = ok ] ;;
     settings) [ -s "$1" ] && jq -e --argjson m "$(settings_marks)" "$JQ_LIB has_kit_groups(\$m)" "$1" >/dev/null 2>&1 ;;
-    cursor) [ -s "$1" ] && jq -e --argjson m "$(cursor_marks)" "$JQ_LIB has_kit_flat(\$m)" "$1" >/dev/null 2>&1 ;;
   esac
 }
 # record_original <real-file> <fresh-backup-or-empty> <kind>: once per file; kit content found in place
@@ -781,10 +761,7 @@ fold_journal() {
     | { version: ($r.version // $o.version), kit_home: ($r.kit_home // $o.kit_home), mode: ($r.mode // $o.mode),
         primary: ($r.primary // $o.primary), share: ($r.share // $o.share),
         profiles: ((($o.profiles // []) + [$J[] | select(.rec == "run") | (.profiles // [])[]]) | uniq),
-        cursor_dirs: ((($o.cursor_dirs // []) + [$J[] | select(.rec == "run") | ((.cursor_dirs // [])[]), (.cursor_dir // empty)] | map(select(. != ""))) | uniq),
         bin_dirs: ((($o.bin_dirs // []) + [$J[] | select(.rec == "run") | ((.bin_dirs // [])[]), (.bin_dir // empty)] | map(select(. != ""))) | uniq),
-        no_cursor: (if ($r | has("no_cursor")) then $r.no_cursor else ($o.no_cursor // false) end),
-        cursor_dir: (if ($r | has("cursor_dir")) then $r.cursor_dir else ($o.cursor_dir // "") end),
         no_cli: (if ($r | has("no_cli")) then $r.no_cli else ($o.no_cli // false) end),
         bin_dir: (if ($r | has("bin_dir")) then $r.bin_dir else ($o.bin_dir // "") end),
         created: (([$J[] | select(.rec == "removed") | .path]) as $rm
@@ -952,7 +929,8 @@ identity_conflict() {
   return 0
 }
 
-# ---------------------------------------------------------------- skills / commands
+# ---------------------------------------------------------------- skills / commands / agents
+KIT_KINDS="skills commands agents"   # the payload dirs whose items are linked (or copied) into each profile
 # kit_item_owned <link>: 0 when the symlink points into THIS install's kit home. The kit-home forms are
 # computed once per run; the common case (a link the kit made, exact path) needs no tr/sed/realpath.
 KIT_OWN_A=""; KIT_OWN_B=""; KIT_OWN_CA=""; KIT_OWN_CB=""
@@ -1080,53 +1058,7 @@ is_system_dir() {
   return 1
 }
 
-# hooks_target_guard <resolved hooks.json target> <profiles>: the file the kit merges Cursor hooks into
-# when ~/.cursor/hooks.json is a (dotfiles) symlink. Prints why and returns 1 when it must not be used:
-#   (a) its directory is / or a system directory;
-#   (b) its directory IS a profile root or the kit home root, or is inside the kit home;
-#   (c) its name is a Claude Code / kit config file (settings.json, settings.local.json, .claude.json,
-#       CLAUDE.md, install.json, *.md);
-#   (d) it is not a .json file.
-# Allowed: HOME itself (~/cursor-hooks.json), subfolders of a profile (~/.claude/cursor/hooks.json),
-# dotfiles directories.
-hooks_target_guard() {
-  local t="$1" b d r id p k list np
-  b="${t##*/}"; d=$(dirname "$t")
-  case "$b" in settings.json|settings.local.json|.claude.json|install.json|CLAUDE.md|*.md)
-    echo "it is a Claude Code or claude-kit configuration file ($b)"; return 1 ;; esac
-  case "$b" in *.json) ;; *) echo "it is not a .json file ($b)"; return 1 ;; esac
-  r=$(canon_real "$d")
-  is_system_dir "$r" && { echo "its directory is / or a system directory ($r)"; return 1; }
-  [ "$r" = "$(canon_real "$KH")" ] && { echo "its directory is the kit home"; return 1; }
-  case "$r/" in "$(canon_real "$KH")/"*) echo "it is inside the kit home"; return 1 ;; esac
-  while IFS= read -r p; do
-    [ -n "$p" ] || continue
-    [ "$r" = "$(canon_real "$p")" ] && { echo "its directory is the profile root $(disp "$p")"; return 1; }
-  done <<EOF
-$2
-EOF
-  # the same by identity, for aliases (case, Unicode, symlinks): / and profile roots equal to the
-  # directory; the kit home equal to the directory or one of its ancestors
-  if [ -d "$d" ] && d=$(cd -P "$d" 2>/dev/null && pwd -P) && [ -n "$d" ]; then
-    list=$(printf '%s\n%s' / "$KH")
-    while IFS= read -r p; do [ -n "$p" ] && list=$(printf '%s\n%s' "$list" "$p"); done <<EOF
-$2
-EOF
-    np=$(printf '%s\n' "$list" | grep -c .)
-    k=0
-    while [ -n "$d" ] && [ "$k" -lt 64 ]; do list=$(printf '%s\n%s' "$list" "$d"); [ "$d" = / ] && break; d="${d%/*}"; [ -n "$d" ] || d=/; k=$((k + 1)); done
-    r=$(printf '%s\n' "$list" | kit_devino_lines | awk -v np="$np" '
-      NR <= np { id[NR] = $0; next }
-      { if ($0 == "-") next
-        if (NR == np + 1) { if ($0 == id[1]) { print "its directory is /"; exit }
-                            for (i = 3; i <= np; i++) if (id[i] != "-" && $0 == id[i]) { print "its directory is a profile root"; exit } }
-        if (id[2] != "-" && $0 == id[2]) { print "it is inside the kit home"; exit } }')
-    [ -n "$r" ] && { echo "$r"; return 1; }
-  fi
-  return 0
-}
-
-# dir_guard <dir> <profiles (newline list)>: prints why the dir must never be used as a Cursor or CLI
+# dir_guard <dir> <profiles (newline list)>: prints why the dir must never be used as the CLI link
 # dir and returns 1 - /, a system directory, HOME, a profile (or inside one), or the kit home (or inside).
 # Comparisons use canon_real on both sides, so letter case (macOS, Windows), drive-letter forms and
 # repeated slashes cannot slip past it.
@@ -1241,8 +1173,31 @@ EOF
   done < "$WORK/prune.tsv"
 }
 
-link_kit_items() { # profile kind(skills|commands)
-  local p="$1" kind="$2" dir real src name dst target made=0 linked=0 h oldh
+# agent_named_in <dir> <kit agent file>: prints the user's own agent file in <dir> (searched recursively,
+# like Claude Code does) that declares the same frontmatter name; 1 when there is none. Claude Code
+# identifies agents by that name, so a kit agent next to it could take its place.
+agent_named_in() {
+  local f n
+  n=$(sed -n 's/^name:[[:space:]]*//p' "$2" | head -1)
+  [ -n "$n" ] || return 1
+  while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    [ -L "$f" ] && kit_item_owned "$f" && continue
+    old_copy_hash "$f" >/dev/null && continue      # a kit copy (an old name of the same agent is pruned later)
+    printf '%s' "$f"; return 0
+  done <<EOF
+$(find "$1/" -name '*.md' ! -type d -exec awk -v n="$n" '
+  FNR == 1 { on = ($0 ~ /^---[ \t\r]*$/); next }
+  on && /^---[ \t\r]*$/ { on = 0 }
+  on && /^name:/ { v = $0; sub(/^name:[ \t]*/, "", v); sub(/[ \t\r]+$/, "", v); gsub(/^["\047]|["\047]$/, "", v); if (v == n) print FILENAME }' {} + 2>/dev/null | sed 's#//*#/#g')
+EOF
+  return 1
+}
+
+link_all_kit_items() { local k; for k in $KIT_KINDS; do link_kit_items "$1" "$k"; done; }
+
+link_kit_items() { # profile kind(one of KIT_KINDS)
+  local p="$1" kind="$2" dir real src name dst target made=0 linked=0 h oldh own
   dir="$p/$kind"
   real=$(realpath_of "$dir")
   if ! claim "dir:$real"; then say "  $kind: $(disp "$dir") is shared with an earlier profile; already handled"; return 0; fi
@@ -1258,7 +1213,7 @@ link_kit_items() { # profile kind(skills|commands)
     name=$(basename "$src")
     case "$kind" in
       skills) [ -d "$src" ] || continue ;;
-      commands) [ -f "$src" ] || continue; case "$name" in *.md) ;; *) continue ;; esac ;;
+      *) [ -f "$src" ] || continue; case "$name" in *.md) ;; *) continue ;; esac ;;
     esac
     dst="$dir/$name"; target="$KH/$kind/$name"
     if [ -L "$dst" ]; then
@@ -1280,6 +1235,8 @@ link_kit_items() { # profile kind(skills|commands)
       else
         say "  SKIP $kind/$name: $(disp "$dst") already exists and is not from the kit (left untouched)"; SKIPPED=$((SKIPPED + 1)); continue
       fi
+    elif [ "$kind" = agents ] && own=$(agent_named_in "$dir" "$src"); then
+      say "  SKIP $kind/$name: your own $(disp "$own") already defines the agent \"$(basename "$name" .md)\" (left untouched)"; rec_removed "$dst"; SKIPPED=$((SKIPPED + 1)); continue
     fi
     if can_symlink; then
       rec_created link "$dst" "$target" ""
@@ -1301,35 +1258,11 @@ link_kit_items() { # profile kind(skills|commands)
   return 0
 }
 
-# ---------------------------------------------------------------- Cursor
-install_cursor() {
-  local cd="$CURSOR_DIR" f real bk="" marks frag src
-  [ "$NO_CURSOR" = 1 ] && return 0
-  [ -d "$cd" ] || return 0
-  [ -f "$PAYLOAD/cursor/hooks.json" ] || return 0
-  f="$cd/hooks.json"; real=$(realpath_of "$f")
-  claim "file:$real" || return 0
-  marks=$(cursor_marks)
-  frag=$(jq -c --arg kh "$KH_CURSOR" "$JQ_LIB subst(\$kh) | .hooks" "$PAYLOAD/cursor/hooks.json")
-  src="$real"; [ -s "$real" ] || { echo '{"version":1}' > "$WORK/cempty.json"; src="$WORK/cempty.json"; }
-  if ! { jq -e 'type == "object" and ((.hooks // {}) | type) == "object"' "$src" >/dev/null 2>&1 \
-         && jq --argjson m "$marks" --argjson f "$frag" "$JQ_LIB strip_flat(\$m; false) | add_hooks(\$f)" "$src" > "$WORK/cursor.new" 2>/dev/null; }; then
-    say "  SKIP Cursor: $(disp "$real") is not hooks JSON the kit can merge into; left untouched (fix it and re-run to add the kit hooks)"
-    SKIPPED=$((SKIPPED + 1)); return 0
-  fi
-  if [ -f "$real" ] && cmp -s "$WORK/cursor.new" "$real"; then record_original "$real" "" cursor; say "  Cursor: $(disp "$real") already up to date"; return 0; fi
-  if [ -f "$real" ]; then bk=$(backup_file "$real") || die "cannot back up $(disp "$real"); stopped before editing it"; fi
-  record_original "$real" "$bk" cursor
-  if act "merge the kit Cursor hooks into $(disp "$real") (your Cursor hooks kept${bk:+; backup: $(disp "$bk")})"; then
-    write_atomic "$real" "$WORK/cursor.new" || die "cannot write $real"
-  fi
-}
-
 # ---------------------------------------------------------------- Shared mode
 backup_name() { local b="$1.backup"; [ -e "$b" ] || [ -L "$b" ] && b="$1.backup.$TS"; printf '%s' "$b"; }
 
 # primary_will_have <item>: the primary install creates these
-primary_will_have() { case "$1" in CLAUDE.md|settings.json|skills|commands) return 0 ;; esac; return 1; }
+primary_will_have() { case "$1" in CLAUDE.md|settings.json|skills|commands|agents) return 0 ;; esac; return 1; }
 
 # plan_relinks -> RELINK_COUNT (items that would be replaced), used for the running-session check
 plan_relinks() {
@@ -1474,7 +1407,7 @@ install_kit_home() {
   cp -R "$PAYLOAD/." "$new/" || { rm -rf "$new"; die "cannot copy the kit into $new"; }
   printf '%s\n' "$KIT_VERSION" > "$new/VERSION"
   printf 'claude-kit home: managed by claude-kit and replaced on every update.\nrun %s\n' "$TS" > "$new/$SENTINEL"
-  chmod +x "$new/bin/claude-kit" "$new/installer/setup-core.sh" "$new"/hooks/*.sh "$new"/cursor/hooks/*.sh 2>/dev/null
+  chmod +x "$new/bin/claude-kit" "$new/installer/setup-core.sh" "$new"/hooks/*.sh 2>/dev/null
   if [ -d "$KH/state" ]; then mv "$KH/state" "$new/state" || { rm -rf "$new"; die "cannot carry over $KH/state"; }; fi
   if [ -e "$KH" ]; then mv "$KH" "$old" || { [ -d "$new/state" ] && mv "$new/state" "$KH/state"; rm -rf "$new"; die "cannot replace $KH"; }; fi
   mv "$new" "$KH" || { [ -d "$new/state" ] && [ -e "$old" ] && mv "$new/state" "$old/state"; [ -e "$old" ] && mv "$old" "$KH"; rm -rf "$new"; die "cannot move the new kit into $KH"; }
@@ -1537,7 +1470,7 @@ preflight() {
     for d in "$p" "$(dirname "$(realpath_of "$p/settings.json")")" "$(dirname "$(realpath_of "$p/CLAUDE.md")")"; do
       check_backup_dir "$d"
     done
-    for kind in skills commands; do
+    for kind in $KIT_KINDS; do
       d="$p/$kind"
       if [ -d "$d" ]; then [ -w "$(realpath_of "$d")" ] || die "no write permission to $(disp "$d"). Nothing was changed."
       fi
@@ -1546,27 +1479,11 @@ preflight() {
 $SELECTED
 EOF
   local why
-  if [ -n "$CURSOR_DIR_ARG" ] && [ "$NO_CURSOR" != 1 ]; then
-    why=$(dir_guard "$CURSOR_DIR" "$SELECTED") || die "refusing --cursor-dir $(disp "$CURSOR_DIR"): $why. Nothing was changed."
-  fi
   if [ -n "$BIN_DIR" ] && [ "$NO_CLI" != 1 ]; then
     why=$(dir_guard "$BIN_DIR" "$SELECTED") || die "refusing --bin-dir $(disp "$BIN_DIR"): $why. Nothing was changed."
   fi
-  if [ -n "$CURSOR_DIR_ARG" ] && [ "$NO_CURSOR" != 1 ] && [ ! -d "$CURSOR_DIR" ]; then
-    die "--cursor-dir $(disp "$CURSOR_DIR") does not exist. Nothing was changed."
-  fi
   if [ -n "$BIN_DIR" ] && [ "$NO_CLI" != 1 ] && [ ! -d "$BIN_DIR" ]; then
     die "--bin-dir $(disp "$BIN_DIR") does not exist. Nothing was changed."
-  fi
-  if [ "$NO_CURSOR" != 1 ] && [ -d "$CURSOR_DIR" ] && [ -f "$PAYLOAD/cursor/hooks.json" ]; then
-    [ -w "$CURSOR_DIR" ] || die "no write permission to $(disp "$CURSOR_DIR") (the kit merges its Cursor hooks there; --no-cursor skips Cursor). Nothing was changed."
-    check_backup_dir "$CURSOR_DIR"
-    d=$(dirname "$(realpath_of "$CURSOR_DIR/hooks.json")")    # the target of a dotfiles symlink
-    if [ "$d" != "$(realpath_of "$CURSOR_DIR")" ]; then
-      why=$(hooks_target_guard "$(realpath_of "$CURSOR_DIR/hooks.json")" "$SELECTED") || die "refusing: $(disp "$CURSOR_DIR/hooks.json") points to $(disp "$(realpath_of "$CURSOR_DIR/hooks.json")"), and $why. Nothing was changed. (--no-cursor skips Cursor.)"
-      [ -w "$d" ] || die "no write permission to $(disp "$d") (where ~/.cursor/hooks.json points). Nothing was changed."
-      check_backup_dir "$d"
-    fi
   fi
   kh_safety
   kh_parent=$(dirname "$KH"); while [ ! -d "$kh_parent" ]; do kh_parent=$(dirname "$kh_parent"); done
@@ -1636,14 +1553,14 @@ EOF
     say "Primary $(disp "$PRIMARY"):"
     mk_profile_dir "$PRIMARY"
     install_claude_md "$PRIMARY"; install_settings "$PRIMARY"
-    link_kit_items "$PRIMARY" skills; link_kit_items "$PRIMARY" commands
+    link_all_kit_items "$PRIMARY"
     while IFS= read -r p; do
       [ -n "$p" ] && [ "$p" != "$PRIMARY" ] || continue
       mk_profile_dir "$p"
       if keys=$(identity_conflict "$(realpath_of "$PRIMARY/settings.json")" "$(realpath_of "$p/settings.json")"); then
         say "Profile $(disp "$p"): installed in Independent mode instead of sharing, because its settings.json identity/provider keys are not identical to the primary's ($keys); none of its items are linked to the primary."
         install_claude_md "$p"; install_settings "$p"
-        link_kit_items "$p" skills; link_kit_items "$p" commands
+        link_all_kit_items "$p"
         continue
       fi
       share_profile "$p"
@@ -1656,12 +1573,11 @@ EOF
       say "Profile $(disp "$p"):"
       mk_profile_dir "$p"
       install_claude_md "$p"; install_settings "$p"
-      link_kit_items "$p" skills; link_kit_items "$p" commands
+      link_all_kit_items "$p"
     done <<EOF
 $SELECTED
 EOF
   fi
-  install_cursor
   link_cli
   if [ "$DRY" = 1 ]; then
     say ""; say "Dry run: nothing was changed."; return 0
@@ -1676,34 +1592,25 @@ EOF
 }
 
 # ---------------------------------------------------------------- uninstall
-# Manifest entries are only acted on under a recorded profile, the kit home, ~/.cursor or the CLI link dirs.
+# Manifest entries are only acted on under a recorded profile, the kit home or the CLI link dirs.
 bad_root() { # real path -> 0 when it must never be an allowed root (/, HOME, or above HOME)
   [ -z "$1" ] || [ "$1" = / ] && return 0
   case "$HOME_REAL/" in "$1/"*) return 0 ;; esac
   return 1
 }
 has_dot_segment() { case "$1/" in */../*|*/./*) return 0 ;; esac; return 1; }
-build_allowed() { # -> ALLOWED (general real roots), BIN_REALS, CURSOR_REAL, $WORK/profiles.ok (filtered)
+build_allowed() { # -> ALLOWED (general real roots), BIN_REALS, $WORK/profiles.ok (filtered)
   local p r d
   ALLOWED=""; : > "$WORK/profiles.ok"
   r=$(realpath_of "$KH"); bad_root "$r" || ALLOWED=$(add_line "$ALLOWED" "$r")
-  # Cursor and CLI dirs come from install.json (what the install really used), never from flags; the
-  # defaults stay allowed for records written before these fields existed. Only the roles below apply
-  # there (a claude-kit link pointing into the kit home; the hooks.json the kit merged and its backups).
-  local cdirs bdirs cd
-  cdirs=$(jq -r '(.cursor_dirs // [])[] | select(type == "string" and (test("\n") | not))' "$MANIFEST" 2>/dev/null)
+  # CLI dirs come from install.json (what the install really used), never from flags; the defaults
+  # stay allowed for records written before these fields existed. Only one role applies there (a
+  # claude-kit link pointing into the kit home).
+  local bdirs
   bdirs=$(jq -r '(.bin_dirs // [])[] | select(type == "string" and (test("\n") | not))' "$MANIFEST" 2>/dev/null)
   BIN_REALS=""
   while IFS= read -r d; do [ -n "$d" ] && BIN_REALS=$(add_line "$BIN_REALS" "$(realpath_of "$d")"); done <<EOF
 $(printf '%s\n%s\n%s' "$bdirs" "$HOME/.local/bin" "$HOME/bin")
-EOF
-  CURSOR_REALS=""; CURSOR_HOOKS_REALS=""
-  while IFS= read -r cd; do
-    [ -n "$cd" ] || continue
-    CURSOR_REALS=$(add_line "$CURSOR_REALS" "$(realpath_of "$cd")")
-    CURSOR_HOOKS_REALS=$(add_line "$CURSOR_HOOKS_REALS" "$(realpath_of "$cd/hooks.json")")   # a dotfiles symlink resolves elsewhere
-  done <<EOF
-$(printf '%s\n%s' "$cdirs" "$HOME/.cursor")
 EOF
   while IFS= read -r p; do
     [ -n "$p" ] || continue
@@ -1726,8 +1633,7 @@ real_of_entry() { # path -> real parent + name (the entry itself is not followed
   printf '%s/%s' "${dr%/}" "$(basename "$x")"
 }
 # path_ok <path> [role]: general = under the kit home or a filtered recorded profile (real paths only);
-#   cli-link = the claude-kit link in ~/.local/bin or ~/bin; cursor = ~/.cursor/hooks.json;
-#   cursor-backup = inside ~/.cursor/.claude-kit-backups/
+#   cli-link = the claude-kit link in ~/.local/bin or ~/bin
 path_ok() {
   local r a
   r=$(real_of_entry "$1") || return 1
@@ -1736,23 +1642,6 @@ path_ok() {
       [ "$(basename "$r")" = claude-kit ] || return 1
       while IFS= read -r a; do [ -n "$a" ] && [ "$(dirname "$r")" = "$a" ] && return 0; done <<EOF
 $BIN_REALS
-EOF
-      return 1 ;;
-    cursor)
-      while IFS= read -r a; do [ -n "$a" ] && [ "$r" = "$a/hooks.json" ] && return 0; done <<EOF
-$CURSOR_REALS
-EOF
-      while IFS= read -r a; do [ -n "$a" ] && [ "$r" = "$a" ] && return 0; done <<EOF
-$CURSOR_HOOKS_REALS
-EOF
-      return 1 ;;
-    cursor-backup)
-      while IFS= read -r a; do
-        [ -n "$a" ] || continue
-        case "$r" in "$a/.claude-kit-backups/"*) return 0 ;; esac
-      done <<EOF
-$CURSOR_REALS
-$(printf '%s\n' "$CURSOR_HOOKS_REALS" | while IFS= read -r x; do [ -n "$x" ] && dirname "$x"; done)
 EOF
       return 1 ;;
   esac
@@ -1799,9 +1688,8 @@ unmerge_original() {
       else
         act "remove the claude-kit block from $(disp "$f")" && write_atomic "$f" "$WORK/u.out"
       fi ;;
-    settings|cursor)
-      if [ "$kind" = settings ]; then m=$(settings_marks); prog="strip_groups(\$m; false)"; chk="has_kit_groups(\$m)"
-      else m=$(cursor_marks); prog="strip_flat(\$m; false)"; chk="has_kit_flat(\$m)"; fi
+    settings)
+      m=$(settings_marks); prog="strip_groups(\$m; false)"; chk="has_kit_groups(\$m)"
       jq -e . "$f" >/dev/null 2>&1 || { warn "$(disp "$f") is not valid JSON; left as is (remove the claude-kit hook entries by hand)"; return 0; }
       jq -e --argjson m "$m" "$JQ_LIB $chk" "$f" >/dev/null 2>&1 || return 0
       # the original the kit started from: the backup, {} when the kit created the file, the file itself for strip-only
@@ -1819,7 +1707,7 @@ unmerge_original() {
         act "remove the claude-kit hook entries from $(disp "$f")" && write_atomic "$f" "$WORK/u.json"
       elif [ -n "$orig" ] && [ "$cur" = "$orig" ]; then
         act "restore $(disp "$f") (original bytes)" && write_atomic "$f" "$bk"
-      elif [ -z "$bk" ] && { [ "$cur" = '{}' ] || { [ "$kind" = cursor ] && [ "$cur" = '{"version":1}' ]; }; }; then
+      elif [ -z "$bk" ] && [ "$cur" = '{}' ]; then
         act "remove $(disp "$f") (the kit created it)" && rm -f "$f"
       else
         act "remove the claude-kit hook entries from $(disp "$f")" && write_atomic "$f" "$WORK/u.json"
@@ -1846,23 +1734,14 @@ do_uninstall() {
   [ -f "$MANIFEST" ] || die "no claude-kit install found ($(disp "$MANIFEST") is missing). Nothing was changed."
   jq -e . "$MANIFEST" >/dev/null 2>&1 || die "$(disp "$MANIFEST") is not valid JSON. Nothing was changed."
   local n t p g b k h NOTNL NOTNLREC why rprofiles
-  # recorded Cursor / CLI dirs are checked before anything is touched: a tampered record must not
-  # aim the uninstall at /, a system dir, HOME, a profile or the kit home
+  # recorded CLI dirs are checked before anything is touched: a tampered record must not aim the
+  # uninstall at /, a system dir, HOME, a profile or the kit home
   rprofiles=$(jq -r '.profiles[]? | select(type == "string" and (test("\n") | not))' "$MANIFEST")
   while IFS= read -r p; do
     [ -n "$p" ] || continue
-    why=$(dir_guard "$p" "$rprofiles") || die "refusing to uninstall: $(disp "$MANIFEST") records the Cursor/CLI directory $(disp "$p"), and $why. Fix or remove that entry. Nothing was changed."
+    why=$(dir_guard "$p" "$rprofiles") || die "refusing to uninstall: $(disp "$MANIFEST") records the CLI directory $(disp "$p"), and $why. Fix or remove that entry. Nothing was changed."
   done <<EOF
-$(jq -r '[(.cursor_dirs // [])[], (.bin_dirs // [])[], (.cursor_dir // ""), (.bin_dir // "")] | .[] | select(type == "string" and . != "" and (test("\n") | not))' "$MANIFEST")
-EOF
-  # the files the kit merges Cursor hooks into: each recorded Cursor dir's hooks.json target, and every
-  # recorded Cursor original - their directories must pass the same guard
-  while IFS= read -r p; do
-    [ -n "$p" ] || continue
-    why=$(hooks_target_guard "$p" "$rprofiles") || die "refusing to uninstall: $(disp "$MANIFEST") makes the kit edit the Cursor hooks file $(disp "$p"), and $why. Fix or remove that entry. Nothing was changed."
-  done <<EOF
-$(jq -r '[(.originals // [])[] | select(.kind == "cursor") | .path] | .[] | select(type == "string" and . != "" and (test("\n") | not))' "$MANIFEST")
-$(jq -r '[(.cursor_dirs // [])[], (.cursor_dir // "")] | .[] | select(type == "string" and . != "" and (test("\n") | not))' "$MANIFEST" | while IFS= read -r c; do [ -e "$c/hooks.json" ] && realpath_of "$c/hooks.json" && echo; done)
+$(jq -r '[(.bin_dirs // [])[], (.bin_dir // "")] | .[] | select(type == "string" and . != "" and (test("\n") | not))' "$MANIFEST")
 EOF
   # Entries whose paths contain a newline would be split into several paths: never use them.
   NOTNL='select(type == "string" and (test("\n") | not))'
@@ -1905,13 +1784,11 @@ EOF
   jq -r "(.originals // []) | .[] | $NOTNLREC | [.path, (.backup // \"\"), (.kind // \"\")] | join(\"\\u001f\")" "$MANIFEST" > "$WORK/orig.tsv"
   while IFS="$US" read -r p b k; do
     [ -n "$p" ] || continue
-    if [ "$k" = cursor ]; then
-      path_ok "$p" cursor || { refuse_path "$p"; continue; }
-      [ -z "$b" ] || path_ok "$b" cursor-backup || b=""
-    else
-      path_ok "$p" || { refuse_path "$p"; continue; }
-      [ -z "$b" ] || path_ok "$b" || b=""
-    fi
+    # a kind this version does not handle (e.g. "cursor", written before Cursor support was removed)
+    # is reported and left alone
+    case "$k" in claude-md|settings) ;; *) say "  SKIP $(disp "$p"): recorded by an older claude-kit (kind \"$k\"), not handled by this version; left untouched"; continue ;; esac
+    path_ok "$p" || { refuse_path "$p"; continue; }
+    [ -z "$b" ] || path_ok "$b" || b=""
     unmerge_original "$p" "$b" "$k"
   done < "$WORK/orig.tsv"
   # 3. kit content left in profile files the manifest did not record (e.g. restored backups)

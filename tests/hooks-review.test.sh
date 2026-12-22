@@ -1,6 +1,6 @@
 #!/bin/bash
-# Regression tests for the adversarial review of the hooks: stop-gate (#8, #16 deny framing)
-# and the Cursor session-context cap (#16). The verifier is a fake `claude` that logs its calls.
+# Regression tests for the adversarial review of the hooks: stop-gate (#8, #16 deny framing).
+# The verifier is a fake `claude` that logs its calls.
 . "$(dirname "${BASH_SOURCE[0]}")/helpers.sh"
 mk_kit
 SG="$KIT/hooks/stop-gate.sh"
@@ -125,14 +125,7 @@ for mode in $MODES; do
   assert_eq "[$mode] #8 verifier called for both" $((c0 + 2)) "$(ncalls)"
 done
 
-# #16 Cursor session-context output is capped
 mk_kit
-head -c 30000 /dev/zero | tr '\0' 'y' > "$KIT/rules/discipline.md"
-PAYLOAD='{"conversation_id":"c1"}'
-run_hook jq "$KIT/cursor/hooks/session-context.sh"
-n=$(printf '%s' "$OUT" | wc -c | tr -d ' ')
-[ "$n" -le 10200 ] && pass "#16 cursor session-context output capped ($n bytes)" || fail "#16 cursor session-context capped" "$n bytes"
-valid_json "$OUT" && pass "#16 cursor session-context capped output valid JSON" || fail "#16 cursor JSON" "$(printf '%s' "$OUT" | head -c 200)"
 
 # ---------------------------------------------------------------- round 3: watermark + Bash detection
 for mode in $MODES; do
@@ -273,22 +266,5 @@ assert_eq "1: non-Stop hooks time out within 10 s" 0 "$("$REAL_JQ" '[to_entries[
 stop_to=$("$REAL_JQ" '.Stop[0].hooks[0].timeout' "$F")
 vdef=$(sed -n 's/.*CLAUDE_KIT_VERIFIER_TIMEOUT:-\([0-9]*\).*/\1/p' "$REPO/hooks/stop-gate.sh" | head -n 1)
 [ -n "$vdef" ] && [ "$vdef" -lt "$stop_to" ] && pass "1: verifier timeout ($vdef s) is below the Stop hook timeout ($stop_to s)" || fail "1: verifier timeout below Stop timeout" "verifier=[$vdef] stop=[$stop_to]"
-assert_eq "1: every Cursor hook has a timeout" 0 "$("$REAL_JQ" '[.hooks[][] | select(has("timeout") | not)] | length' "$REPO/cursor/hooks.json")"
-
-# Cursor session-context order: core -> platform -> discipline -> code -> lessons, capped
-mk_kit
-printf 'CODE-RULES\n' > "$KIT/rules/code.md"
-mkdir -p "$HOME_T/.claude/lessons"; printf '# idx\nLESSON-ONE\n' > "$HOME_T/.claude/lessons/INDEX.md"
-PAYLOAD='{"conversation_id":"c2"}'; CLAUDE_KIT_OS=linux run_hook jq "$KIT/cursor/hooks/session-context.sh"
-ctx=$(printf '%s' "$OUT" | "$REAL_JQ" -r .additional_context)
-order=$(printf '%s\n' "$ctx" | grep -nE 'CORE-RULES|PLAT-LINUX|DISC-RULES|CODE-RULES|LESSON-ONE' | cut -d: -f2 | tr '\n' ' ')
-assert_eq "#7 cursor session-context order core -> platform -> discipline -> code -> lessons" "CORE-RULES PLAT-LINUX DISC-RULES CODE-RULES LESSON-ONE " "$order"
-head -c 30000 /dev/zero | tr '\0' 'y' > "$KIT/rules/discipline.md"
-PAYLOAD='{"conversation_id":"c3"}'; CLAUDE_KIT_OS=linux run_hook jq "$KIT/cursor/hooks/session-context.sh"
-ctx=$(printf '%s' "$OUT" | "$REAL_JQ" -r .additional_context)
-assert_has "#7 capped cursor context still starts with core + platform" "$ctx" "CORE-RULES
-
-PLAT-LINUX"
-assert_has "README documents that Cursor gets capped content without code detection" "$(cat "$REPO/README.md")" "Cursor has no code/non-code detection"
 
 finish

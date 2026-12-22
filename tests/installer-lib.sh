@@ -1,6 +1,6 @@
 # Installer e2e helpers (sourced after helpers.sh). Bash 3.2 compatible.
 # Every installer test runs the BUILT dist/install.sh in a throw-away HOME under $T; the real HOME,
-# ~/.claude*, ~/.cursor and ~/.claude-kit are never touched (env -i drops every inherited variable).
+# ~/.claude* and ~/.claude-kit are never touched (env -i drops every inherited variable).
 
 [ -n "$REAL_JQ" ] || { echo "SKIP installer tests need jq on the build machine"; exit 0; }
 T=$(cd "$T" && pwd)   # same dir, without the "//" a TMPDIR ending in "/" leaves (the installer normalizes paths)
@@ -13,7 +13,7 @@ case "${OSTYPE:-}" in msys*|cygwin*) JQ_PATH="$JQ_PATH:$(cygpath -u "${SYSTEMROO
 DIST="$T/dist"
 TAB=$(printf '\t')
 KIT_N=$("$REAL_JQ" '[.. | objects | select(has("command"))] | length' "$REPO/hooks/settings.fragment.json")   # kit hook commands
-KIT_ITEMS=$(( $(find "$REPO/skills" -mindepth 1 -maxdepth 1 -type d | wc -l) + $(ls "$REPO"/commands/*.md | wc -l) ))   # kit skills + commands
+KIT_ITEMS=$(( $(find "$REPO/skills" -mindepth 1 -maxdepth 1 -type d | wc -l) + $(ls "$REPO"/commands/*.md "$REPO"/agents/*.md | wc -l) ))   # kit skills + commands + agents
 
 build_dist() {
   if "$BASH_BIN" "$REPO/build-release.sh" --worktree --version "${1:-9.9.9-test}" --out "$DIST" > "$T/build.log" 2>&1; then

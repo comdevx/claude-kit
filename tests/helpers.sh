@@ -20,9 +20,8 @@ finish() { printf '# %s passed, %s failed\n' "$PASSES" "$FAILS"; [ "$FAILS" -eq 
 
 # Kit fixture: copies the real scripts, writes FAKE rules (the real rules are never used).
 mk_kit() {
-  rm -rf "$KIT"; mkdir -p "$KIT/hooks" "$KIT/rules" "$KIT/cursor/hooks"
+  rm -rf "$KIT"; mkdir -p "$KIT/hooks" "$KIT/rules"
   cp "$REPO"/hooks/*.sh "$REPO"/hooks/*.json "$KIT/hooks/"
-  cp "$REPO"/cursor/hooks/*.sh "$KIT/cursor/hooks/"
   printf 'CORE-RULES\n' > "$KIT/rules/core.md"
   printf 'DISC-RULES\n' > "$KIT/rules/discipline.md"
   printf 'CODE-RULES\n' > "$KIT/rules/code.md"

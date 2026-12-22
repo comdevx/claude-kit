@@ -1,8 +1,8 @@
-# Skills and commands manifest
+# Skills, commands and agents manifest
 
-Every skill and command that was considered for the kit, where it comes from, under what
+Every skill, command and agent that was considered for the kit, where it comes from, under what
 licence, and whether it ships in this repository. `Included = yes` means the files are in
-`skills/` or `commands/`. Skills that are not bundled but are worth installing are listed in
+`skills/`, `commands/` or `agents/`. Skills that are not bundled but are worth installing are listed in
 the README under "Recommended skills".
 
 Policy: a third-party skill is bundled only when its upstream licence allows redistribution
@@ -53,3 +53,11 @@ when they are useful to anyone on any OS; personal or project-specific ones stay
 | fable-rules | own-generic | authored in this kit | MIT (kit licence) | yes (reads `~/.claude-kit/rules/discipline.md`) |
 | review-team | own-generic | authored in this kit | MIT (kit licence) | yes |
 | test-audit | own-generic | authored in this kit | MIT (kit licence) | yes |
+
+## Agents
+
+| Name | Category | Source | Licence | Included |
+|---|---|---|---|---|
+| verifier | own-generic | authored in this kit | MIT (kit licence) | yes (runs the tests and the app; the only PASS/FAIL gate) |
+| bug-hunter | own-generic | authored in this kit | MIT (kit licence) | yes (read-only review for logic errors, races, edge cases and leaks) |
+| security-auditor | own-generic | authored in this kit | MIT (kit licence) | yes (read-only review for exploitable vulnerabilities) |

@@ -5,7 +5,8 @@
 #          <state>/sessions/<sid>.edits (read by stop-gate.sh); the first one of a session (and of each
 #          subagent) also injects rules/code.md once.
 #  posttool (PostToolUse Agent|Task): gives the main session code.md after a subagent got it first.
-#  prompt  (UserPromptSubmit): one-line testing reminder, only while the session is in code mode.
+#  prompt  (UserPromptSubmit): one-line testing reminder, only in code mode and only when source
+#          edits were logged since the last reminder.
 KIT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 . "$KIT_ROOT/hooks/lib.sh" 2>/dev/null || exit 0
 
@@ -72,6 +73,13 @@ case "$mode" in
       fi
     fi
     [ -f "$sd/$s.code" ] || exit 0
+    # Only when source edits (any agent) were logged since the last reminder: <sid>.remind holds the
+    # .edits line count at that time (a shorter log, e.g. after pruning, counts as new edits).
+    n=0; [ -f "$sd/$s.edits" ] && n=$(wc -l < "$sd/$s.edits" | tr -d ' ')
+    last=$(cat "$sd/$s.remind" 2>/dev/null); case "$last" in ''|*[!0-9]*) last=0 ;; esac
+    [ "$n" -gt 0 ] || exit 0
+    [ "$n" -ne "$last" ] || exit 0
+    printf '%s\n' "$n" > "$sd/$s.remind" 2>/dev/null
     kit_emit UserPromptSubmit "Code session reminder: a bug fix needs a regression test that fails before the fix and passes after; new behaviour needs tests; a changed user flow needs an e2e run; verify by really running the code and show the output before saying done." "reminder"
     ;;
 esac

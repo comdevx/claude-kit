@@ -106,9 +106,7 @@ EOF
     pr=$(jq -r '.primary // ""' "$m")
     if [ "$mode" = shared ] && [ -n "$pr" ] && [ ! -d "$pr" ]; then die "the Shared-mode primary $pr does not exist right now; nothing to update"; fi
     set -- "$@" --mode "$mode"
-    # replay the recorded isolation choices (never fall back to ~/.cursor or ~/.local/bin by surprise)
-    [ "$(jq -r '.no_cursor // false' "$m")" = true ] && set -- "$@" --no-cursor
-    cdir=$(jq -r '.cursor_dir // ""' "$m"); [ -n "$cdir" ] && [ "$(jq -r '.no_cursor // false' "$m")" != true ] && set -- "$@" --cursor-dir "$cdir"
+    # replay the recorded isolation choices (never fall back to ~/.local/bin by surprise)
     [ "$(jq -r '.no_cli // false' "$m")" = true ] && set -- "$@" --no-cli
     bdir=$(jq -r '.bin_dir // ""' "$m"); [ -n "$bdir" ] && [ "$(jq -r '.no_cli // false' "$m")" != true ] && set -- "$@" --bin-dir "$bdir"
     if [ "$mode" = shared ]; then
@@ -116,7 +114,7 @@ EOF
       sh=$(jq -r '.share // ""' "$m"); [ -n "$sh" ] && set -- "$@" --share "$sh"
     fi
     # the recorded choices win: isolation settings leaked from the environment are ignored
-    unset CLAUDE_KIT_CURSOR_DIR CLAUDE_KIT_BIN_DIR CLAUDE_KIT_NO_CURSOR CLAUDE_KIT_NO_CLI
+    unset CLAUDE_KIT_BIN_DIR CLAUDE_KIT_NO_CLI
     bash "$dl/install.sh" --kit-home "$KH" --yes "$@"
     exit $? ;;
   version|--version) cat "$KH/VERSION" 2>/dev/null || echo unknown ;;

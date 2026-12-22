@@ -3,7 +3,7 @@ name: mockup-design
 description: >-
   Create web-based HTML/CSS mockups during UI feature planning AND prove the
   implementation matches the approved mockup with the project-agnostic fidelity
-  gate (mockup-spec → mockup-diff → side-by-side PNG sent to the user). Use when
+  gate (mockup-spec → mockup-diff → side-by-side images shown to the user). Use when
   planning UI features, designing interfaces, wireframing, prototyping visual
   layouts before implementation, and BEFORE declaring any mockup-backed UI task
   done. Triggers on: UI planning, mockup, wireframe, prototype, design preview,
@@ -19,7 +19,10 @@ description: >-
 A mockup is a **measurable spec**, not a picture. Every mockup-backed UI task has
 two halves: author the mockup (Steps 1–4) and prove the implementation matches it
 (Step 5). A task is not done until Step 5's diff is clean and the user has the
-side-by-side image.
+side-by-side images.
+
+The user reviews **one local web page** each time, never a set of image files; PNGs are for
+the product reviewer and the gate.
 
 ## Step 1: Discover the project's code patterns
 
@@ -37,6 +40,9 @@ passed it or what the owner approved over it.
 **Case A — modifying existing UI:** replicate the actual component using its real
 CSS/tokens. **Case B — new feature:** write it in the project's framework, naming
 and tokens, as if it were the real implementation living in `docs/mockups/`.
+
+All frames live on one page, `docs/mockups/<name>.html`: a short label on each frame and links
+at the top to jump between them.
 
 Rules that make the mockup verifiable (all mandatory):
 
@@ -79,9 +85,22 @@ Rules that make the mockup verifiable (all mandatory):
   (headless Chrome). When jobs-review is installed, the MAIN session runs its mockup
   checkpoint on those PNGs, every round (a subagent that built the mockup returns the
   PNGs and stops). Keep each round's PNGs in `docs/mockups/rounds/<n>/`.
-- **Preview:** then open the file in the user's browser (`open docs/mockups/x.html`)
-  or show the PNGs, together with the review. Do NOT publish to Artifact unless the
-  user asks for it in that instance.
+- **First delivery:** open the page in the user's browser (`open <file>` on macOS, `xdg-open`
+  on Linux, `start` on Windows; when it needs a server, start a local one and open its URL)
+  and give its path or URL together with the review. Do NOT publish it to a hosted page or
+  Artifact unless the user asks for it in that instance.
+- **Revision:** update the full page (it stays the contract), but open and send only
+  `docs/mockups/<name>-changes.html`, which shows what differs from the last version the USER
+  saw (not from the last internal or product-review round):
+  - each changed frame before and after, side by side, with the changed area marked outside the
+    design itself (a caption, or an outline around the frame), one line on what changed and why,
+    and a link to the full page;
+  - a change shared by many frames (a color, a font) on one representative frame, naming the rest;
+  - the message lists the same changes and nothing else.
+- **Unchanged frames are your check, not the user's:** keep a copy of each version the user saw
+  (HTML and PNGs in `docs/mockups/rounds/<n>/`; note in the task file which round that was) and, before sending a revision, compare every
+  other frame's PNG with it. Fix an unintended difference or show it as a change, then state
+  that the rest is unchanged.
 - **Iterate** until the user explicitly approves. Record the approval and the frame
   selectors in the task file.
 
@@ -127,17 +146,18 @@ with "match the mockup visually" / "make it look like the mockup".
 3. **Every divergence is either fixed or approved by the user** — approved ones go
    into `map.json` → `approved` with the reason. Never mark something approved
    yourself; never widen `tolPx` to make it pass.
-4. **Send the image.** Show `side-by-side.png` to the user (`open <png>` and give
-   the path) together with the diff table in the final report. Do not ask the user
-   to "refresh and check" — the gate output is the proof, and the user must see it.
+4. **Show the result.** Put every `side-by-side.png` with its diff table (`diff.md`) on one
+   local page, `<scratchpad>/fidelity/index.html`, open it for the user and give the path; a
+   single image may be opened directly. Do not ask the user to "refresh and check" — the
+   gate output is the proof, and the user must see it.
 5. Re-run the gate after every later visual fix in the same task; the last report
    before closing the task must be a clean run for every approved frame.
 
 ## Cleanup
 
 After implementation is complete, the gate is clean and the jobs-review ship
-checkpoint (when installed) has passed or been overridden, remove the mockup HTML
-and `rounds/`, but keep `spec/` + `map.json` if the project wants regression protection
+checkpoint (when installed) has passed or been overridden, remove the mockup HTML,
+the changes page and `rounds/`, but keep `spec/` + `map.json` if the project wants regression protection
 (re-running Step 5 later catches drift); otherwise remove `docs/mockups/` entirely.
 
 ---

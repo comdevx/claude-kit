@@ -26,16 +26,22 @@ skills/$n has no MANIFEST row" ;;
 skills/$n MANIFEST row is not Included yes ($line)" ;;
   esac
 done
+for f in "$ROOT"/commands/*.md "$ROOT"/agents/*.md; do
+  [ -f "$f" ] || continue
+  n=$(basename "$f" .md)
+  printf '%s\n' "$rows" | awk -F'\t' -v n="$n" '$1 == n && $2 ~ /^yes/ { ok = 1 } END { exit !ok }' || p="$p
+${f#"$ROOT"/} has no MANIFEST row that says Included yes"
+done
 while IFS="$(printf '\t')" read -r n inc; do
   case "$inc" in yes*) ;; *) continue ;; esac
-  if [ ! -f "$ROOT/skills/$n/SKILL.md" ] && [ ! -f "$ROOT/commands/$n.md" ]; then
+  if [ ! -f "$ROOT/skills/$n/SKILL.md" ] && [ ! -f "$ROOT/commands/$n.md" ] && [ ! -f "$ROOT/agents/$n.md" ]; then
     p="$p
-MANIFEST says $n is included but neither skills/$n/SKILL.md nor commands/$n.md exists"
+MANIFEST says $n is included but none of skills/$n/SKILL.md, commands/$n.md, agents/$n.md exists"
   fi
 done <<EOF
 $rows
 EOF
-res "skills and commands match MANIFEST.md" "${p#
+res "skills, commands and agents match MANIFEST.md" "${p#
 }"
 
 # b. frontmatter
@@ -61,6 +67,22 @@ $n: no description"; continue; fi
 $n: description is $len chars (max 1024)"
 done
 res "SKILL.md frontmatter (name matches dir, description <= 1024)" "${p#
+}"
+
+# b2. agents: Claude Code identifies an agent by its frontmatter name, so it must match the file name
+p=""
+for f in "$ROOT"/agents/*.md; do
+  [ -f "$f" ] || continue
+  n=$(basename "$f" .md)
+  fm=$(awk 'NR==1 { if ($0 != "---") exit; next } /^---[[:space:]]*$/ { exit } { print }' "$f")
+  [ "$(printf '%s\n' "$fm" | sed -n 's/^name:[[:space:]]*//p')" = "$n" ] || p="$p
+agents/$n.md: frontmatter name does not match the file name"
+  for k in description tools model effort; do
+    printf '%s\n' "$fm" | grep -q "^$k: *[^ ]" || p="$p
+agents/$n.md: no $k"
+  done
+done
+res "agents/*.md frontmatter (name matches file; description, tools, model, effort set)" "${p#
 }"
 
 # c. rule size cap, counted like the doctor's char_count

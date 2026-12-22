@@ -175,29 +175,19 @@ if [ -x /bin/dash ]; then
   fi
 fi
 
-# ---------------------------------------------------------------- Cursor wiring + CLI link on PATH
+# ---------------------------------------------------------------- ~/.cursor left alone + CLI link on PATH
+# Cursor support was removed: an existing ~/.cursor is never read or written.
 new_home "cursor home"
 mkdir -p "$H/.claude" "$H/.cursor" "$H/.local/bin"; printf '{}\n' > "$H/.claude/settings.json"
 printf '{\n  "version": 1,\n  "hooks": { "stop": [ { "command": "echo mine" } ] }\n}\n' > "$H/.cursor/hooks.json"
-before=$(tree "$H")
+before=$(tree "$H"); c0=$(tree "$H/.cursor")
 INST_PATH="$JQ_PATH:$H/.local/bin" run_inst --all --yes
-assert_eq "cursor: exit 0" 0 "$RC"
-assert_eq "cursor: user hook kept" "echo mine" "$("$REAL_JQ" -r '.hooks.stop[0].command' "$H/.cursor/hooks.json")"
-assert_eq "cursor: kit hooks added for 4 events" 4 "$("$REAL_JQ" '[.hooks[][] | select(.command | contains("/.claude-kit/cursor/hooks/"))] | length' "$H/.cursor/hooks.json")"
-khc="$KH"; case "${OSTYPE:-}" in msys*|cygwin*) khc=$(cygpath -m "$KH") ;; esac   # Cursor on Windows gets C:/... paths
-assert_has "cursor: absolute kit path substituted" "$(cat "$H/.cursor/hooks.json")" "$khc/cursor/hooks/stop-gate.sh"
+assert_eq "~/.cursor present: exit 0" 0 "$RC"
+assert_tree_same "~/.cursor present: install leaves it byte-untouched" "$c0" "$(tree "$H/.cursor")"
+assert_not_has "~/.cursor present: install output never mentions Cursor" "$OUT" "Cursor"
+[ ! -e "$KH/cursor" ] && pass "the kit home has no cursor/ dir" || fail "the kit home has no cursor/ dir" "$(ls "$KH/cursor")"
 assert_eq "CLI linked into ~/.local/bin (on PATH)" "$KH/bin/claude-kit" "$(readlink "$H/.local/bin/claude-kit")"
-c1=$(cksum < "$H/.cursor/hooks.json")
-INST_PATH="$JQ_PATH:$H/.local/bin" run_inst --all --yes
-assert_eq "cursor: re-run byte-identical" "$c1" "$(cksum < "$H/.cursor/hooks.json")"
 run_inst --uninstall --yes
-assert_tree_same "cursor: uninstall restores HOME byte-identical" "$before" "$(tree "$H" skip)"
-
-new_home "bad cursor home"
-mkdir -p "$H/.claude" "$H/.cursor"; printf '{}\n' > "$H/.claude/settings.json"; printf 'not json' > "$H/.cursor/hooks.json"
-run_inst --all --yes
-assert_eq "invalid Cursor hooks.json: install still succeeds" 0 "$RC"
-assert_has "invalid Cursor hooks.json: skipped and reported" "$OUT" "SKIP Cursor"
-assert_eq "invalid Cursor hooks.json: left untouched" "not json" "$(cat "$H/.cursor/hooks.json")"
+assert_tree_same "~/.cursor present: uninstall restores HOME byte-identical" "$before" "$(tree "$H" skip)"
 
 finish

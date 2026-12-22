@@ -17,6 +17,12 @@ description: >-
 - **Task list**: `docs/task.md` — format: `| # | Task Title | Status | Ref |` with ⬜/✅
 - **Task details**: `docs/tasks/task-X.md` (one file per task)
 
+## Keeping Task Docs Small
+
+- The task detail file is a short status file, at most ~8KB: status, acceptance checkboxes, what is left, `## Handoff`, commits, and pointers to plan sections as `path` + heading. Never paste plan content or long logs into it.
+- Plans live in their own files. A finished plan, or a finished plan section, moves to `docs/tasks/archive/`, leaving a one-line pointer. When a status file passes ~8KB, move finished detail (old notes, evidence logs) to `docs/tasks/archive/task-X-<topic>.md` the same way.
+- Read plan and archive files by section: `grep -n '^#' <file>` to find the heading, then read only that range (offset/limit). Never cat a whole plan or archive file or dump it with a broad grep. Questions like "what is left on task X" go to a `haiku` agent that reads the status file and answers in a few lines.
+
 ## Creating Tasks
 
 **Step 0**: Check size — if too large (10+ files, vague scope, entire phase), AUTO-SPLIT without asking.
@@ -25,7 +31,7 @@ description: >-
 
 1. `git pull` (if git project)
 2. Read `docs/task.md` for latest task number (create if first task)
-3. Create `docs/tasks/task-X.md` using template at `references/template.md` in this skill directory
+3. Create `docs/tasks/task-X.md` using template at `references/template.md` in this skill directory (a short status file, see Keeping Task Docs Small)
 4. Add row to `docs/task.md`
 5. Commit & push task files (if git project)
 6. Confirm to user
