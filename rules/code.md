@@ -65,9 +65,9 @@
 - Any change to appearance (new UI, or layout, styling, component, spacing or color edits) needs a
   real HTML/CSS mockup built with the project's own styles and components (never ASCII), saved in
   the repo (e.g. `docs/mockups/`) and shown to the user as one local web page (a revision shows only
-  what changed) before real code changes. Iterate until the
-  user explicitly approves, and only then implement the approved mockup. Start the mockup without waiting for plan approval. Its frames cover the
-  smallest and largest target size, empty, one and many items, the longest text, and light and
+  what changed) before real code changes. Iterate until the user explicitly approves, and only then
+  implement the approved mockup. Start the mockup without waiting for plan approval. Its frames cover
+  the smallest and largest target size, empty, one and many items, the longest text, and light and
   dark. Copy or typo fixes with no visual impact need no mockup.
 - Product review: the main session dispatches the jobs-review skill's fresh reviewer for a new app
   or any user-facing addition before its plan, every mockup before the user sees it, and the real

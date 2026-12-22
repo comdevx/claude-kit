@@ -2,8 +2,33 @@
 
 ## Unreleased
 
+### Added
+
+- Agents: `verifier`, `bug-hunter` and `security-auditor` (`agents/`), installed like the kit
+  commands: linked or copied, shared, checked by `doctor`, removed by `uninstall`. Your own agent
+  with the same file name, or with the same `name:` in another file, is kept and the kit one is
+  skipped.
+- Skills `jobs-review` (product review at four checkpoints) and `ui-verification` (every control
+  tested, layout checked in the real app, web and native).
+- Core rules: the main session coordinates and sets model and effort per agent; a fresh verifier
+  checks every behavior change; risky changes get a code review first; short briefs and reports;
+  long-running processes are stopped before a task closes.
+- An update removes the links and unmodified copies of kit items that a release dropped.
+
+### Changed
+
+- e2e specs are required for any user-facing flow change, whatever layer the code is in, and the
+  stop gate checks it.
+- The stop gate uses a lean verifier call and allows a turn to end while only background agents have
+  unverified edits. The code reminder appears only after new source edits.
+- `mockup-design` shows one local web page; a revision shows only what changed.
+- `task-management` keeps task files small; the task list also reads markdown checklists.
+- Shared mode: the primary now always has an `agents` directory, so a secondary profile's own
+  `agents` directory is always replaced by a link, with the original kept as `agents.backup`.
+
 ### Removed
 
+- The `/review-team` command. Use `/code-review`, or the new review agents.
 - Cursor support. The kit no longer ships Cursor hooks (`cursor/`), no longer merges anything into
   `~/.cursor/hooks.json`, and no longer reads or writes `~/.cursor` at all. The installer options
   `--no-cursor` and `--cursor-dir` and the variables `CLAUDE_KIT_NO_CURSOR` and

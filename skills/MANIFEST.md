@@ -51,7 +51,6 @@ when they are useful to anyone on any OS; personal or project-specific ones stay
 | Name | Category | Source | Licence | Included |
 |---|---|---|---|---|
 | fable-rules | own-generic | authored in this kit | MIT (kit licence) | yes (reads `~/.claude-kit/rules/discipline.md`) |
-| review-team | own-generic | authored in this kit | MIT (kit licence) | yes |
 | test-audit | own-generic | authored in this kit | MIT (kit licence) | yes |
 
 ## Agents

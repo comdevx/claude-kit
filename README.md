@@ -180,16 +180,19 @@ path to use.
 
 ## Automatic code vs non-code detection
 
-The always-on rules are short. The coding rules (tests, delegation, mockup gate, product review
-checkpoints, native app verification, stop-gate contract) are injected only once per session, and only when the session shows a code signal:
-the first edit of a source file (or a shell command that writes one, such as `> file.ts`, `tee`,
+The always-on rules cover how the main session coordinates subagents, reviews and verifies their
+work, and keeps the context small. The coding rules (tests, e2e, mockup gate, product review
+checkpoints, native app verification, stop-gate contract) are injected only once per session, and
+only when the session shows a code signal: the first edit of a source file (or a shell command that writes one, such as `> file.ts`, `tee`,
 `sed -i`, `cp`/`mv` onto a source path), in the main session or in a subagent. A chat about writing,
 planning or research never pays for the coding rules, and a coding session picks them up
 automatically without you asking.
 
 The same hook logs every source edit to the kit's per-session state. The stop gate runs its
 verifier only when that log has entries newer than its last "allow" decision, so research-only
-subagents and chat never trigger it, while edits made by background agents are never missed.
+subagents and chat never trigger it, while edits made by background agents are never missed. When
+only background agents that are still running made the edits, it lets a turn end if the message says
+that verification is pending.
 
 ## Recommended skills (not bundled)
 
