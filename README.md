@@ -60,13 +60,16 @@ dash read piped scripts ahead and the installer then stops (without changing any
 
 The kit home must be a directory the kit owns: an existing, non-empty directory without the kit's
 `.claude-kit-home` marker is never replaced, and HOME, a profile directory (or anything inside or
-around one) and `/` are refused as `--kit-home`. The kit home is replaced on every update, so do
-not edit files in it: customise in your own `CLAUDE.md`, outside the claude-kit block.
+around one) and `/` are refused as `--kit-home`, as is a path with quotes or backticks. The kit home is
+replaced on every update, so do not edit files in it: customise in your own `CLAUDE.md`, outside the
+claude-kit block. A kit skill, command or agent in a profile is a link into the kit home, so editing it
+edits the kit's file. If you did, update and uninstall first save your version in the profile's
+`.claude-kit-backups/` and print where; to go on using it, copy it back under a name of your own.
 
 Each change is journaled to `~/.claude-kit/state/journal.jsonl` before it is made, so a run that is
-interrupted (Ctrl-C, a crash, a full disk) can still be undone with `claude-kit uninstall`. Every
-check that can fail (JSON that cannot be merged, directories that are not writable) runs before the
-first write.
+interrupted (Ctrl-C, a crash, a full disk) can still be undone with `claude-kit uninstall`, or finished by
+running the installer again. That includes an interrupted uninstall. Every check that can fail (JSON that
+cannot be merged, directories that are not writable) runs before the first write.
 
 The kit files go to `~/.claude-kit` (`%USERPROFILE%\.claude-kit` on Windows), outside every profile.
 Each profile only gets a small managed block in `CLAUDE.md`, the kit hook entries in `settings.json`
@@ -135,7 +138,7 @@ Two modes:
   `settings.json` merge and its own links to the kit skills, commands and agents. If you already
   have a skill, command or agent with the same name as a kit one, yours is kept and the kit one is
   skipped (reported in the output). For agents the `name:` in the file counts too, whatever the file
-  is called.
+  is called; if you add such an agent later, the next update removes the kit one.
 - **Shared**: you pick a primary profile, which gets the Independent install. In every other
   selected profile the shared items are replaced by symlinks to the primary's; the replaced
   originals are kept as `<name>.backup` (or `<name>.backup.<timestamp>`). Share levels:
@@ -175,7 +178,7 @@ path to use.
 | `claude-kit status` | Show installed version, kit home, profiles and mode. |
 | `claude-kit profiles` | Detect profiles again and (re)configure them (menu, or the installer options). `--list` only prints them. |
 | `claude-kit update` | Download the latest `install.sh` and `SHA256SUMS`, verify the checksum, and re-run it with your recorded profiles and mode. A mismatch is refused. |
-| `claude-kit doctor` | Check `jq` and `bash`, that every kit hook path resolves, that shared links are still links, that rule files are within the size cap, that each `CLAUDE.md` has its block and that `settings.json` is valid JSON. Prints a fix for every problem. |
+| `claude-kit doctor` | Check `jq` and `bash`, that every kit hook path resolves, that shared links are still links, that rule files are within the size cap, that each `CLAUDE.md` has its block, that `settings.json` is valid JSON, and that no Cursor hooks file still runs the hooks of a 0.1.x kit. Prints a fix for every problem. |
 | `claude-kit uninstall` | Remove the managed `CLAUDE.md` blocks, the kit hook entries, and the links and copies the kit created (from its manifest only), then the kit home. Offers to restore each `.backup` the kit made (`--yes` restores them all); backups the kit did not make are never touched. A fresh install followed by an uninstall leaves your profile byte-identical. |
 
 ## Automatic code vs non-code detection
@@ -192,7 +195,9 @@ The same hook logs every source edit to the kit's per-session state. The stop ga
 verifier only when that log has entries newer than its last "allow" decision, so research-only
 subagents and chat never trigger it, while edits made by background agents are never missed. When
 only background agents that are still running made the edits, it lets a turn end if the message says
-that verification is pending.
+that verification is pending: a message that says nothing else passes at once, any other wording is
+judged by a short model call. Those edits stay open and are checked once the agents have reported,
+also when the gate gave up after three denies in a row.
 
 ## Recommended skills (not bundled)
 
