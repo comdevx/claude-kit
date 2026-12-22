@@ -379,6 +379,8 @@ setup_paths() {
   KH=$(expand_path "$kh") || die "cannot resolve kit home: $kh"
   case "$KH" in *'"'*|*"$NL"*) die "kit home path must not contain quotes or newlines: $KH" ;; esac
   KH_CMD=$(home_form "$KH")            # used in Claude Code hook commands ($HOME stays literal)
+  # KH_CMD lands inside double quotes in every hook command, where a backtick or backslash is live
+  case "$KH_CMD" in *'`'*|*'\'*) die "kit home path must not contain backticks or backslashes (it is part of the hook commands): $KH" ;; esac
   if rel=$(home_rel "$KH"); then KH_IMPORT="~/$rel"; else KH_IMPORT="$KH"; fi
   MANIFEST="$KH/state/install.json"
   TS="$(date +%Y%m%d-%H%M%S)-$$"
@@ -651,24 +653,51 @@ share_items() { if [ "$SHARE" = config+history ]; then echo "$CONFIG_ITEMS $HIST
 # Every change is journaled to $KH/state/journal.jsonl BEFORE it is made. The journal is folded into
 # the manifest at the end of the run and by the EXIT/INT/TERM trap, so an interrupted run can still be
 # uninstalled; uninstall also folds a journal that was never folded.
-JOURNAL=""; LEFTOVER_MANIFEST=""
-journal_start() {
-  [ "$DRY" = 1 ] && return 0
-  mkdir -p "$KH/state" || die "cannot create $KH/state"
-  JOURNAL="$KH/state/journal.jsonl"
-  if [ -n "$LEFTOVER_MANIFEST" ] && jq -e . "$LEFTOVER_MANIFEST" >/dev/null 2>&1; then
-    # the declined leftover's records go first: newer records of this run win per path, while the
-    # leftover's original backups (the true pre-kit originals) win for originals
-    jq -c '{rec: "run", version, kit_home, mode, primary, share, profiles: (.profiles // []),
-            bin_dirs: (.bin_dirs // [])},
-           ((.created // [])[] | {rec: "created"} + .), ((.originals // [])[] | {rec: "original"} + .),
-           ((.backups // [])[] | {rec: "backup", path: .})' "$LEFTOVER_MANIFEST" >> "$JOURNAL" || die "cannot merge $LEFTOVER_MANIFEST"
-  fi
+JOURNAL=""
+LEFTOVERS=""   # manifests of kit homes an interrupted run left behind, oldest first (see recover_records)
+on_disk() { [ -e "$1" ] || [ -L "$1" ]; }
+# merge_leftovers <journal>: adds the records of the leftover manifests to a journal. They are older than
+# this install's own: a newer record of the same path wins, while their original backups (the true pre-kit
+# originals) win for originals. When this install has a manifest of its own, only the records that lead to
+# a user's original still on disk are added, so entries it dropped since do not come back.
+merge_leftovers() {
+  local m b line
+  : > "$WORK/leftover.jsonl"
+  while IFS= read -r m; do
+    [ -n "$m" ] && jq -e . "$m" >/dev/null 2>&1 || continue
+    jq -c '{rec: "leftover-run", profiles: (.profiles // []), bin_dirs: (.bin_dirs // [])},
+           ((.originals // [])[] | {rec: "leftover-original"} + .),
+           ((.backups // [])[] | {rec: "backup", path: .})' "$m" >> "$WORK/leftover.jsonl" || die "cannot merge $m"
+    jq -c '(.created // [])[] | {rec: "leftover-created"} + .' "$m" > "$WORK/leftover.created" || die "cannot merge $m"
+    if [ -f "$MANIFEST" ]; then
+      while IFS= read -r line; do
+        b=$(printf '%s' "$line" | jq -r '.backup // ""')
+        if [ -n "$b" ] && on_disk "$b"; then printf '%s\n' "$line" >> "$WORK/leftover.jsonl"; fi
+      done < "$WORK/leftover.created"
+    else cat "$WORK/leftover.created" >> "$WORK/leftover.jsonl"; fi
+  done <<EOF
+$LEFTOVERS
+EOF
+  [ ! -s "$WORK/leftover.jsonl" ] || cat "$WORK/leftover.jsonl" >> "$1" || die "cannot write $1"
+}
+run_record() {
   jq -cn --arg v "$KIT_VERSION" --arg kh "$KH" --arg mode "$MODE" --arg primary "${PRIMARY:-}" --arg share "${SHARE:-}" \
     --arg ncli "$NO_CLI" --arg bdir "$( [ "$NO_CLI" = 1 ] || printf '%s' "$BIN_DIR")" \
     --arg profiles "$SELECTED" '{rec: "run", version: $v, kit_home: $kh, mode: $mode, primary: $primary, share: $share,
       no_cli: ($ncli == "1"), bin_dir: $bdir,
-      profiles: ($profiles | split("\n") | map(select(length > 0)))}' >> "$JOURNAL" || die "cannot write $JOURNAL"
+      profiles: ($profiles | split("\n") | map(select(length > 0)))}'
+}
+journal_start() {
+  local b
+  [ "$DRY" = 1 ] && return 0
+  mkdir -p "$KH/state" || die "cannot create $KH/state"
+  chmod go-rwx "$KH/state" 2>/dev/null     # the hooks keep edit logs and transcript extracts in it
+  JOURNAL="$KH/state/journal.jsonl"
+  merge_leftovers "$JOURNAL"
+  run_record >> "$JOURNAL" || die "cannot write $JOURNAL"
+  while IFS= read -r b; do [ -z "$b" ] || rec_backup "$b"; done <<EOF
+$SAVED
+EOF
 }
 jrec() { # one JSON object line
   [ -n "$JOURNAL" ] && [ "$DRY" != 1 ] || return 0
@@ -683,7 +712,7 @@ rec_original() { # path backup-or-empty kind
 }
 rec_backup() { jrec "$(jq -cn --arg p "$1" '{rec: "backup", path: $p}')"; }
 rec_removed() { jrec "$(jq -cn --arg p "$1" '{rec: "removed", path: $p}')"; }   # drop the created entry for a path
-known_manifests() { [ -f "$MANIFEST" ] && printf '%s\n' "$MANIFEST"; [ -n "$LEFTOVER_MANIFEST" ] && [ -f "$LEFTOVER_MANIFEST" ] && printf '%s\n' "$LEFTOVER_MANIFEST"; return 0; }
+known_manifests() { [ -f "$MANIFEST" ] && printf '%s\n' "$MANIFEST"; [ -n "$LEFTOVERS" ] && printf '%s\n' "$LEFTOVERS"; return 0; }
 old_has_original() {
   local m
   while IFS= read -r m; do
@@ -745,37 +774,46 @@ copy_hash() {
   elif [ -f "$1" ]; then cksum < "$1" | awk '{print $1 "-" $2}'; fi
 }
 
-# fold_journal: merge $KH/state/journal.jsonl into the manifest (newest record per path wins for
-# created entries, the oldest original backup wins), then remove the journal.
-fold_journal() {
-  local j="$KH/state/journal.jsonl"
+# fold_state <state dir>: merge its journal.jsonl into its install.json, then remove the journal. The
+# records are applied in the order they were written, so the newest one per path wins ("created" or
+# "removed"); the oldest original backup wins. A share record that replaces one with a backup keeps that
+# backup, so the user's original is never forgotten. Folding the same journal twice changes nothing.
+fold_state() {
+  local j="$1/journal.jsonl" m="$1/install.json"
   [ -f "$j" ] || return 0
-  if [ -f "$MANIFEST" ] && jq -e . "$MANIFEST" >/dev/null 2>&1; then cp "$MANIFEST" "$WORK/old.json"; else echo '{}' > "$WORK/old.json"; fi
+  if [ -f "$m" ] && jq -e . "$m" >/dev/null 2>&1; then cp "$m" "$WORK/old.json"; else echo '{}' > "$WORK/old.json"; fi
   jq -nR --slurpfile old "$WORK/old.json" --arg now "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '
     def uniq: reduce .[] as $x ([]; if index([$x]) then . else . + [$x] end);
     def first_per_path: reduce .[] as $x ([]; if any(.[]; .path == $x.path) then . else . + [$x] end);
-    def newest_per_path: reverse | first_per_path | reverse;
+    def shared: .type == "share-link" or .type == "junction" or .type == "import-file";
+    def newest_per_path: reduce .[] as $x ([];
+      ([.[] | select(.path == $x.path)] | last // {}) as $p
+      | map(select(.path != $x.path))
+      + (if $x.rec == "removed" then []
+         elif ($x | shared) and ($p | shared) and ($x.backup // "") == "" and ($p.backup // "") != "" then [$x + {backup: $p.backup}]
+         else [$x] end));
     [inputs | (try fromjson catch empty) | objects] as $J
     | ($old[0] // {}) as $o
     | ([$J[] | select(.rec == "run")] | last // {}) as $r
+    | [$J[] | select(.rec == "leftover-run")] as $L
     | { version: ($r.version // $o.version), kit_home: ($r.kit_home // $o.kit_home), mode: ($r.mode // $o.mode),
         primary: ($r.primary // $o.primary), share: ($r.share // $o.share),
-        profiles: ((($o.profiles // []) + [$J[] | select(.rec == "run") | (.profiles // [])[]]) | uniq),
-        bin_dirs: ((($o.bin_dirs // []) + [$J[] | select(.rec == "run") | ((.bin_dirs // [])[]), (.bin_dir // empty)] | map(select(. != ""))) | uniq),
+        profiles: (($L + [$o] + [$J[] | select(.rec == "run")] | map((.profiles // [])[])) | uniq),
+        bin_dirs: (($L + [$o] + [$J[] | select(.rec == "run")] | map(((.bin_dirs // [])[]), (if .rec == "run" then (.bin_dir // empty) else empty end)) | map(select(. != ""))) | uniq),
         no_cli: (if ($r | has("no_cli")) then $r.no_cli else ($o.no_cli // false) end),
         bin_dir: (if ($r | has("bin_dir")) then $r.bin_dir else ($o.bin_dir // "") end),
-        created: (([$J[] | select(.rec == "removed") | .path]) as $rm
-                  | ((($o.created // []) + [$J[] | select(.rec == "created") | del(.rec)]) | newest_per_path)
-                  | map(select(.path as $q | $rm | index($q) | not))),
-        originals: ((($o.originals // []) + [$J[] | select(.rec == "original") | del(.rec)]) | first_per_path),
+        created: (([$J[] | select(.rec == "leftover-created")] + [($o.created // [])[] | objects]
+                   + [$J[] | select(.rec == "created" or .rec == "removed")]) | newest_per_path | map(del(.rec))),
+        originals: (([$J[] | select(.rec == "leftover-original")] + ($o.originals // []) + [$J[] | select(.rec == "original")])
+                    | map(if type == "object" then del(.rec) else . end) | first_per_path),
         backups: ((($o.backups // []) + [$J[] | select(.rec == "backup") | .path]) | uniq),
         updated_at: $now }' "$j" > "$WORK/manifest.json" || { warn "cannot fold $j into the manifest; it is kept for the next run"; return 1; }
-  write_atomic "$MANIFEST" "$WORK/manifest.json" && rm -f "$j"
+  write_atomic "$m" "$WORK/manifest.json" && rm -f "$j"
 }
 
 on_exit() {
   local rc=$?
-  if [ -n "$JOURNAL" ] && [ -f "$JOURNAL" ]; then fold_journal; fi
+  if [ -n "$JOURNAL" ] && [ -f "$JOURNAL" ]; then fold_state "$KH/state"; fi
   rm -rf "$WORK"
   exit "$rc"
 }
@@ -786,9 +824,20 @@ backup_file() {
   dir=$(dirname "$f")
   bdir="$dir/.claude-kit-backups/$TS"
   if [ "$DRY" = 1 ]; then printf '%s' "$bdir/$(basename "$f")"; return 0; fi
-  mkdir -p "$bdir" && cp -p "$f" "$bdir/$(basename "$f")" || die "cannot back up $f"
   rec_backup "$bdir/$(basename "$f")"
+  mkdir -p "$bdir" && cp -p "$f" "$bdir/$(basename "$f")" || die "cannot back up $f"
   printf '%s' "$bdir/$(basename "$f")"
+}
+
+# stale_pid <name.PID>: 0 when the process that made this temporary name is gone
+stale_pid() { case "${1##*.}" in ''|*[!0-9]*) return 1 ;; esac; ! kill -0 "${1##*.}" 2>/dev/null; }
+
+# clean_tmp <dir>: removes the temporary files of a write_atomic that was killed in that directory
+clean_tmp() {
+  local t
+  [ "$DRY" != 1 ] || return 0
+  for t in "$1"/.claude-kit.tmp.*; do [ -f "$t" ] && [ ! -L "$t" ] && stale_pid "$t" && rm -f "$t"; done
+  return 0
 }
 
 # write_atomic <dst> <src>: temp file in the same dir, then rename (keeps the dst's mode)
@@ -866,7 +915,13 @@ claude_md_strip() { # file out : remove the block and the blank line before it (
 }
 
 install_claude_md() { # profile
-  local f="$1/CLAUDE.md" real bk=""
+  local f="$1/CLAUDE.md" real bk="" t d g b
+  share_records "$1" > "$WORK/import.tsv"
+  while IFS="$US" read -r t d g b; do
+    if [ "$t" = import-file ] && [ "$d" = "$f" ] && [ -f "$f" ] && [ "$(cat "$f")" = "$g" ]; then
+      say "  CLAUDE.md: $(disp "$f") imports the primary's, which has the kit block; nothing to add"; return 0
+    fi
+  done < "$WORK/import.tsv"
   real=$(realpath_of "$f")
   if ! claim "file:$real"; then say "  CLAUDE.md: $(disp "$f") is the same file as an earlier profile's; already handled"; return 0; fi
   [ -d "$(dirname "$real")" ] || [ "$DRY" = 1 ] || { warn "skip $(disp "$f"): it points to a missing directory"; return 0; }
@@ -1118,8 +1173,8 @@ EOF
 keep_edited() {
   local b="$2/.claude-kit-backups/$TS/$3"
   if act "keep your edited copy of $3 as $(disp "$b") (a kit copy you edited is never deleted)"; then
-    mkdir -p "$(dirname "$b")" && mv "$1" "$b" || die "cannot move $1 to $b"
     rec_backup "$b"
+    mkdir -p "$(dirname "$b")" && mv "$1" "$b" || die "cannot move $1 to $b"
   fi
 }
 
@@ -1173,25 +1228,49 @@ EOF
   done < "$WORK/prune.tsv"
 }
 
-# agent_named_in <dir> <kit agent file>: prints the user's own agent file in <dir> (searched recursively,
-# like Claude Code does) that declares the same frontmatter name; 1 when there is none. Claude Code
-# identifies agents by that name, so a kit agent next to it could take its place.
+# agent_files_named <dir> <name>: the agent files under <dir> (searched recursively, through symlinked files
+# and directories too) whose frontmatter declares that name. Only readable files reach awk, and as bytes:
+# awk stops at the first file it cannot open (a broken link) and at bytes that are not valid UTF-8, which
+# would hide every file after it. The value is read like YAML: quotes, a "# comment", a BOM, CRLF.
+AGENT_AWK='
+  FNR == 1 { if (substr($0, 1, 3) == "\357\273\277") $0 = substr($0, 4); on = ($0 ~ /^---[ \t\r]*$/); next }
+  on && /^---[ \t\r]*$/ { on = 0 }
+  on && /^name[ \t]*:/ {
+    v = $0; sub(/^name[ \t]*:[ \t]*/, "", v); sub(/[ \t\r]+$/, "", v); q = substr(v, 1, 1)
+    if (q == "\"" || q == "\047") { v = substr(v, 2); i = index(v, q); if (i) v = substr(v, 1, i - 1) }
+    else sub(/[ \t]+#.*$/, "", v)
+    if (v == n) print FILENAME
+  }'
+agent_files_named() {
+  find -L "$1/" -maxdepth 8 -name '*.md' -type f -exec sh -c '
+    n="$1"; prog="$2"; shift 2
+    for f do shift; [ -r "$f" ] && set -- "$@" "$f"; done
+    [ $# -eq 0 ] || LC_ALL=C awk -v n="$n" "$prog" "$@"' sh "$2" "$AGENT_AWK" {} + 2>/dev/null | sed 's#//*#/#g'
+}
+
+# agent_named_in <dir> <kit agent file>: prints the user's own agent file in <dir> that declares the same
+# name; 1 when there is none. Claude Code identifies agents by that name, so a kit agent next to it could
+# take its place.
 agent_named_in() {
   local f n
   n=$(sed -n 's/^name:[[:space:]]*//p' "$2" | head -1)
   [ -n "$n" ] || return 1
+  kit_own_init
   while IFS= read -r f; do
     [ -n "$f" ] || continue
     [ -L "$f" ] && kit_item_owned "$f" && continue
+    case "$(realpath_of "$f")" in "$KIT_OWN_A"/*|"$KIT_OWN_B"/*) continue ;; esac   # the kit's own file, reached another way
     old_copy_hash "$f" >/dev/null && continue      # a kit copy (an old name of the same agent is pruned later)
     printf '%s' "$f"; return 0
   done <<EOF
-$(find "$1/" -name '*.md' ! -type d -exec awk -v n="$n" '
-  FNR == 1 { on = ($0 ~ /^---[ \t\r]*$/); next }
-  on && /^---[ \t\r]*$/ { on = 0 }
-  on && /^name:/ { v = $0; sub(/^name:[ \t]*/, "", v); sub(/[ \t\r]+$/, "", v); gsub(/^["\047]|["\047]$/, "", v); if (v == n) print FILENAME }' {} + 2>/dev/null | sed 's#//*#/#g')
+$(agent_files_named "$1" "$n")
 EOF
   return 1
+}
+# own_agent_wins <kit agent path> <the user's own agent file>
+own_agent_wins() {
+  say "  SKIP agents/$(basename "$1"): your own $(disp "$2") already defines the agent \"$(basename "$1" .md)\" (left untouched)"
+  rec_removed "$1"; SKIPPED=$((SKIPPED + 1))
 }
 
 link_all_kit_items() { local k; for k in $KIT_KINDS; do link_kit_items "$1" "$k"; done; }
@@ -1201,6 +1280,7 @@ link_kit_items() { # profile kind(one of KIT_KINDS)
   dir="$p/$kind"
   real=$(realpath_of "$dir")
   if ! claim "dir:$real"; then say "  $kind: $(disp "$dir") is shared with an earlier profile; already handled"; return 0; fi
+  kit_own_init
   if [ -d "$dir" ] && [ ! -L "$dir" ] && ! dir_recorded "$dir" && only_kit_links "$dir"; then
     rec_created dir "$dir" "" ""   # a dir holding nothing but kit links was made by the kit (record lost)
   fi
@@ -1216,6 +1296,16 @@ link_kit_items() { # profile kind(one of KIT_KINDS)
       *) [ -f "$src" ] || continue; case "$name" in *.md) ;; *) continue ;; esac ;;
     esac
     dst="$dir/$name"; target="$KH/$kind/$name"
+    # an agent of the user's own with the same name wins, also over a kit agent installed before it was added
+    if [ "$kind" = agents ] && own=$(agent_named_in "$dir" "$src"); then
+      if [ -L "$dst" ] && kit_item_owned "$dst"; then
+        act "remove the kit link $(disp "$dst")" && rm -f "$dst"; own_agent_wins "$dst" "$own"; continue
+      elif [ -e "$dst" ] && [ ! -L "$dst" ] && oldh=$(old_copy_hash "$dst"); then
+        if [ -n "$oldh" ] && [ "$(copy_hash "$dst")" = "$oldh" ]; then act "remove the kit copy $(disp "$dst")" && rm -f "$dst"
+        else keep_edited "$dst" "$p" "$kind/$name"; fi
+        own_agent_wins "$dst" "$own"; continue
+      elif ! on_disk "$dst"; then own_agent_wins "$dst" "$own"; continue; fi
+    fi
     if [ -L "$dst" ]; then
       if [ "$(readlink "$dst")" = "$target" ] && can_symlink; then
         rec_created link "$dst" "$target" ""   # (re)record: also covers kit links found without a record
@@ -1235,8 +1325,6 @@ link_kit_items() { # profile kind(one of KIT_KINDS)
       else
         say "  SKIP $kind/$name: $(disp "$dst") already exists and is not from the kit (left untouched)"; SKIPPED=$((SKIPPED + 1)); continue
       fi
-    elif [ "$kind" = agents ] && own=$(agent_named_in "$dir" "$src"); then
-      say "  SKIP $kind/$name: your own $(disp "$own") already defines the agent \"$(basename "$name" .md)\" (left untouched)"; rec_removed "$dst"; SKIPPED=$((SKIPPED + 1)); continue
     fi
     if can_symlink; then
       rec_created link "$dst" "$target" ""
@@ -1260,6 +1348,71 @@ link_kit_items() { # profile kind(one of KIT_KINDS)
 
 # ---------------------------------------------------------------- Shared mode
 backup_name() { local b="$1.backup"; [ -e "$b" ] || [ -L "$b" ] && b="$1.backup.$TS"; printf '%s' "$b"; }
+
+# share_records <dir>: "type<US>path<US>target<US>backup" of every recorded share item directly in <dir>.
+# A backup counts only under the name the kit gives it (<path>.backup or <path>.backup.<time>).
+share_records() {
+  local m
+  while IFS= read -r m; do
+    [ -n "$m" ] || continue
+    jq -r --arg d "$1/" '(.created // [])[] | objects | select(.type == "share-link" or .type == "junction" or .type == "import-file")
+      | select((.path | type) == "string") | [.type, .path, (.target // ""), (.backup // "")] | select(all(.[]; type == "string"))
+      | select(join("") | contains("\n") | not) | select(.[1] | startswith($d)) | select(.[1] | ltrimstr($d) | contains("/") | not)
+      | (.[1] + ".backup") as $b | if .[3] == $b or (.[3] | startswith($b + ".")) then . else .[3] = "" end | join("\u001f")' "$m" 2>/dev/null
+  done <<EOF
+$(known_manifests)
+EOF
+}
+# is_share_item <type> <path> <target>: 0 when the path still is what the kit put there
+is_share_item() {
+  case "$1" in
+    share-link) [ -L "$2" ] && [ "$(readlink "$2")" = "$3" ] ;;
+    # a junction can read back in another spelling; a link of the user's own leads somewhere else
+    junction) [ -L "$2" ] && { [ "$(readlink "$2")" = "$3" ] || [ "$(realpath_of "$2")" = "$(realpath_of "$3")" ]; } ;;
+    import-file)   # also when an install in Independent mode merged the kit block into it
+      [ -f "$2" ] || return 1
+      [ "$(cat "$2")" = "$3" ] && return 0
+      [ "$(block_state "$2")" = ok ] && claude_md_strip "$2" "$WORK/import.strip" && [ "$(cat "$WORK/import.strip")" = "$3" ] ;;
+    *) return 1 ;;
+  esac
+}
+# resume_share <profile>: a run that stopped after moving an item aside (install), or after removing its
+# link (uninstall), left the path empty and the user's original under its backup name. Put it back first:
+# the install then goes on from a complete profile, and the record of the original is made anew.
+resume_share() {
+  local t d g b
+  share_records "$1" > "$WORK/resume.tsv"
+  while IFS="$US" read -r t d g b; do
+    [ -n "$b" ] && ! on_disk "$d" && on_disk "$b" || continue
+    if act "put back $(disp "$d") from $(disp "$b") (an earlier run was interrupted here)"; then
+      mv "$b" "$d" || die "cannot move $b back to $d"
+      rec_removed "$d"
+    fi
+  done < "$WORK/resume.tsv"
+}
+# plan_aside <path>: sets BK, the backup name for an item about to be replaced (empty when there is no item),
+# and KIT_SHARE to its record type when the item is the kit's own link or import file: that one is removed,
+# not kept, and the original it stood for stays its backup. Any other earlier original still on disk stays
+# recorded.
+plan_aside() {
+  local t d g b
+  BK=""; KIT_SHARE=0
+  on_disk "$1" || return 0
+  share_records "$(dirname "$1")" > "$WORK/aside.tsv"
+  while IFS="$US" read -r t d g b; do
+    [ "$d" = "$1" ] || continue
+    if [ "$KIT_SHARE" = 0 ] && is_share_item "$t" "$d" "$g"; then KIT_SHARE="$t"; { [ -n "$b" ] && on_disk "$b"; } && BK="$b"
+    elif [ -n "$b" ] && [ "$b" != "$BK" ] && on_disk "$b"; then
+      rec_backup "$b"; say "  note: $(disp "$b") is an earlier original of $(disp "$1"); it stays there"
+    fi
+  done < "$WORK/aside.tsv"
+  [ "$KIT_SHARE" != 0 ] || BK=$(backup_name "$1")
+}
+move_aside() { # path (after plan_aside)
+  if [ "$KIT_SHARE" = junction ]; then remove_junction "$1" || die "cannot remove $1"
+  elif [ "$KIT_SHARE" != 0 ]; then rm -f "$1" || die "cannot remove $1"
+  elif [ -n "$BK" ]; then mv "$1" "$BK" || die "cannot move $1"; fi
+}
 
 # primary_will_have <item>: the primary install creates these
 primary_will_have() { case "$1" in CLAUDE.md|settings.json|skills|commands|agents) return 0 ;; esac; return 1; }
@@ -1302,31 +1455,28 @@ share_profile() { # secondary
       say "  $item: already shared (import of the primary)"; continue
     fi
     if can_symlink; then
-      bk=""
-      if [ -e "$dst" ] || [ -L "$dst" ]; then bk=$(backup_name "$dst"); fi
+      plan_aside "$dst"; bk="$BK"
       rec_created share-link "$dst" "$src" "$bk"
       if act "link $(disp "$dst") -> $(disp "$src")${bk:+ (original kept as $(disp "$bk"))}"; then
-        if [ -n "$bk" ]; then mv "$dst" "$bk" || die "cannot move $dst"; fi
+        move_aside "$dst"
         ln -s "$src" "$dst" || { [ -n "$bk" ] && mv "$bk" "$dst"; die "cannot link $dst"; }
       fi
       continue
     fi
     # ---- Windows fallback: no native symlinks
-    if [ -d "$src" ]; then
-      bk=""
-      if [ -e "$dst" ] || [ -L "$dst" ]; then bk=$(backup_name "$dst"); fi
+    if [ -d "$src" ] || { [ ! -e "$src" ] && in_list "$item" "$(printf '%s\n' $KIT_KINDS)"; }; then   # (dry run: not created yet)
+      plan_aside "$dst"; bk="$BK"
       rec_created junction "$dst" "$src" "$bk"
       if act "junction $(disp "$dst") -> $(disp "$src")${bk:+ (original kept as $(disp "$bk"))}"; then
-        if [ -n "$bk" ]; then mv "$dst" "$bk" || die "cannot move $dst"; fi
+        move_aside "$dst"
         make_junction "$src" "$dst" || { [ -n "$bk" ] && mv "$bk" "$dst"; die "cannot create a junction at $dst"; }
       fi
     elif [ "$item" = CLAUDE.md ]; then
-      bk=""
-      if [ -e "$dst" ] || [ -L "$dst" ]; then bk=$(backup_name "$dst"); fi
+      plan_aside "$dst"; bk="$BK"
       printf '@%s/CLAUDE.md\n' "$(disp "$PRIMARY")" > "$WORK/import.md"
       rec_created import-file "$dst" "@$(disp "$PRIMARY")/CLAUDE.md" "$bk"
       if act "make $(disp "$dst") a one-line import of $(disp "$src")${bk:+ (original kept as $(disp "$bk"))}"; then
-        if [ -n "$bk" ]; then mv "$dst" "$bk" || die "cannot move $dst"; fi
+        move_aside "$dst"
         cp "$WORK/import.md" "$dst" || die "cannot write $dst"
       fi
     elif [ "$item" = settings.json ]; then
@@ -1368,59 +1518,213 @@ EOF
   fi
 }
 
-# restore_leftover_kit_home: an interrupted swap leaves $KH.old.N holding the install record. Offer
-# to put it back instead of starting a fresh manifest.
-restore_leftover_kit_home() {
-  local o found=""
-  for o in "$KH".old.*; do
-    [ -d "$o" ] && is_kit_home "$o" && [ -f "$o/state/install.json" ] && found="$o"
-  done
-  [ -n "$found" ] || return 0
-  if [ -f "$MANIFEST" ]; then
-    say "Note: an interrupted update left an older kit home at $(disp "$found"); $(disp "$KH") has its own install record, so it is used. Delete the old one when you no longer need it."
-    return 0
+# remove_kit_home <dir>: the record and then the marker go last. A removal that is cut short leaves a directory
+# that is still known as the kit's, and the next run finishes it.
+remove_kit_home() {
+  if [ -d "$1" ] && [ ! -L "$1" ]; then
+    find "$1" -mindepth 1 -maxdepth 1 ! -name state ! -name "$SENTINEL" -exec rm -rf {} +
+    rm -rf "$1/state"
   fi
+  rm -rf "$1"
+}
+
+# leftover_dirs: the kit homes a stopped swap left next to $KH ($KH.old.PID: the previous one, $KH.new.PID:
+# the next one), .new first
+leftover_dirs() {
+  local o
+  for o in "$KH".new.* "$KH".old.*; do
+    case "${o##*.}" in ''|*[!0-9]*) continue ;; esac
+    [ -d "$o" ] && [ ! -L "$o" ] || continue
+    if is_kit_home "$o" || [ -z "$(ls -A "$o")" ]; then printf '%s\n' "$o"; fi     # (empty: stopped right after mkdir)
+  done
+}
+# drop_leftover <dir> <payload or empty>: removes a leftover that holds no record of its own
+drop_leftover() {
+  stale_pid "$1" || return 0            # another installer is still working on it
+  case "$1" in "$KH".old.*) save_edited_items "$1" "$2" ;; esac   # no link ever pointed into a .new one
+  act "remove the leftover kit home $(disp "$1") of an interrupted run" && remove_kit_home "$1"
+}
+
+# recover_records <payload or empty> [force]: an interrupted run can leave its record in a journal that was
+# never folded, or in a leftover kit home. Bring all of it back before anything else changes, so that no
+# original and no backup is forgotten. force: restore without asking (uninstall needs the record).
+recover_records() {
+  local o found=""
+  LEFTOVERS=""
+  if [ "$DRY" != 1 ]; then
+    while IFS= read -r o; do
+      [ -n "$o" ] && [ -f "$o/state/journal.jsonl" ] || continue
+      case "$o" in "$KH".new.*) continue ;; esac     # never got as far as changing a profile
+      say "Folding the journal of an unfinished run into the manifest first."
+      fold_state "$o/state" || die "cannot read $(disp "$o/state/journal.jsonl"). Nothing was changed."
+    done <<EOF
+$(printf '%s\n' "$KH"; leftover_dirs)
+EOF
+  fi
+  if [ ! -f "$MANIFEST" ]; then
+    # the newest record wins; .old on a tie, because .new only holds a copy of it
+    while IFS= read -r o; do
+      [ -n "$o" ] && [ -f "$o/state/install.json" ] || continue
+      { [ -z "$found" ] || [ ! "$found/state/install.json" -nt "$o/state/install.json" ]; } && found="$o"
+    done <<EOF
+$(leftover_dirs)
+EOF
+    [ -z "$found" ] || restore_leftover_kit_home "$found" "${2:-}"
+  fi
+  # the other leftovers: removed when this install's record says the same, merged when it does not
+  while IFS= read -r o; do
+    [ -n "$o" ] || continue
+    if [ ! -f "$o/state/install.json" ] || cmp -s "$o/state/install.json" "$MANIFEST"; then drop_leftover "$o" "$1"; continue; fi
+    LEFTOVERS=$(add_line "$LEFTOVERS" "$o/state/install.json")
+    [ -f "$MANIFEST" ] && say "Note: an interrupted update left another kit home at $(disp "$o"). Its install record is merged into this one; delete that directory when you no longer need it."
+  done <<EOF
+$(leftover_dirs)
+EOF
+  if [ "$(count_lines "$LEFTOVERS")" -gt 1 ]; then   # oldest first (merge_leftovers)
+    LEFTOVERS=$(printf '%s\n' "$LEFTOVERS" | tr '\n' '\0' | xargs -0 ls -1tr)
+  fi
+  return 0
+}
+
+# restore_leftover_kit_home <dir> [force]: put the kit home of an interrupted swap back, instead of
+# starting a fresh manifest
+restore_leftover_kit_home() {
+  local found="$1"
   if [ -e "$KH" ] && ! { [ -d "$KH" ] && { [ -z "$(ls -A "$KH" 2>/dev/null)" ] || is_kit_home "$KH"; }; }; then
     die "an interrupted update left your previous kit home at $(disp "$found"), but $(disp "$KH") is now a different directory. Move $(disp "$KH") aside and re-run to restore it. Nothing was changed."
   fi
-  if ask "An interrupted update left your previous kit home (with its install record) at $(disp "$found"). Restore it?" y; then
-    act "restore the previous kit home from $(disp "$found")" || return 0
-    if [ -d "$KH" ]; then
-      if [ -z "$(ls -A "$KH" 2>/dev/null)" ]; then rmdir "$KH"; else mv "$KH" "$KH.partial.$TS" || die "cannot move $KH aside"; say "  kept the partial kit home as $(disp "$KH.partial.$TS")"; fi
-    fi
+  if [ "${2:-}" != force ] && ! ask "An interrupted update left your previous kit home (with its install record) at $(disp "$found"). Restore it?" y; then
+    say "  not restoring it; its install record is merged into the new one (the old directory stays at $(disp "$found"); delete it when you no longer need it)"
+    return 0
+  fi
+  act "restore the previous kit home from $(disp "$found")" || return 0
+  if is_kit_home "$KH"; then
+    # stopped before the renames: the kit home itself is whole, only its record was moved
+    if [ -d "$KH/state" ]; then write_atomic "$MANIFEST" "$found/state/install.json"; else mv "$found/state" "$KH/state"; fi \
+      || die "cannot restore the install record from $found"
+    say "  restored the install record from $(disp "$found")"
+  else
+    [ ! -d "$KH" ] || rmdir "$KH" || die "cannot replace the empty $KH"
     mv "$found" "$KH" || die "cannot restore $found to $KH"
     say "  restored the previous kit home from $(disp "$found")"
-  else
-    LEFTOVER_MANIFEST="$found/state/install.json"
-    say "  not restoring it; its install record is merged into the new one (the old directory stays at $(disp "$found"); delete it when you no longer need it)"
   fi
+}
+
+# A link into the kit home means that editing the kit's skill, command or agent in a profile edits the kit
+# home, which an update replaces. $SHIPPED lists the checksum of each of those files as installed.
+SHIPPED=".claude-kit-shipped"
+kit_item_sums() { # kit home -> "crc size path" per file of the linked items
+  (cd "$1" 2>/dev/null && for k in $KIT_KINDS; do [ ! -d "$k" ] || find "$k" -type f ! -name .DS_Store -exec cksum {} +; done) | LC_ALL=C sort
+}
+edited_items() { # kit home -> the items (skills/x, agents/y.md) with a file the user changed or added
+  local ref="$1/$SENTINEL"
+  if [ -f "$1/$SHIPPED" ]; then
+    kit_item_sums "$1" > "$WORK/now.sums"
+    LC_ALL=C comm -13 "$1/$SHIPPED" "$WORK/now.sums" | sed -E 's/^[0-9]+[[:space:]]+[0-9]+[[:space:]]+//'
+  else   # installed by a version without that list: whatever was modified after the install finished copying
+    [ -f "$ref" ] || ref="$1/VERSION"
+    [ ! -f "$ref" ] || (cd "$1" && for k in $KIT_KINDS; do [ ! -d "$k" ] || find "$k" -type f ! -name .DS_Store -newer "$ref"; done)
+  fi | awk -F/ 'NF > 1 { print $1 "/" $2 }' | LC_ALL=C sort -u
+}
+# edit_owner <item>: the profile that keeps the edited item: the first one that links to it, else the first
+# that exists, else the directory the kit home is in
+edit_owner() {
+  local p first=""
+  while IFS= read -r p; do
+    case "$p" in /*) ;; *) continue ;; esac
+    [ -d "$p" ] && ! has_dot_segment "$p" && ! bad_root "$(realpath_of "$p")" || continue
+    [ -n "$first" ] || first="$p"
+    [ -L "$p/$1" ] && kit_item_owned "$p/$1" && { printf '%s' "$p"; return 0; }
+  done <<EOF
+$(known_manifests | while IFS= read -r m; do jq -r '.profiles[]? | strings' "$m" 2>/dev/null; done; printf '%s\n' "${SELECTED:-}")
+EOF
+  printf '%s' "${first:-$(dirname "$KH")}"
+}
+# save_edited_items <kit home> <payload that replaces it, empty on uninstall>: copies every edited item to a
+# profile's backups and says so, before the kit home is replaced or removed
+SAVED=""
+save_edited_items() {
+  local it p b n old h
+  edited_items "$1" > "$WORK/edited.txt"
+  while IFS= read -r it; do
+    [ -n "$it" ] && [ -e "$1/$it" ] || continue
+    h=$(copy_hash "$1/$it")
+    [ -n "$2" ] && [ "$(copy_hash "$2/$it")" = "$h" ] && continue      # the update brings the same content
+    p=$(edit_owner "$it")/.claude-kit-backups
+    for old in "$p"/*/"$it"; do                                       # kept by an earlier, interrupted run
+      [ -e "$old" ] && [ "$(copy_hash "$old")" = "$h" ] && { say "  your edited $it is already kept as $(disp "$old")"; continue 2; }
+    done
+    b="$p/$TS/$it"; n=1
+    while on_disk "$b"; do b="$p/$TS/$it.$n"; n=$((n + 1)); done
+    if act "keep your edited $it as $(disp "$b") (you changed the kit's file through its link; to go on using yours, save it under a name of your own)"; then
+      mkdir -p "$(dirname "$b")" && cp -Rp "$1/$it" "$b" || die "cannot keep your edited $it as $b. The kit home was not replaced."
+      SAVED=$(add_line "$SAVED" "$b")
+    fi
+  done < "$WORK/edited.txt"
+}
+
+# carry_state <from> <to>: a copy, so that at every moment one kit home holds the whole record. Hooks of a
+# running session may add or remove session files meanwhile; only the record itself must be complete.
+carry_state() {
+  mkdir -p "$2" || return 1
+  cp -Rp "$1/." "$2/" 2>/dev/null
+  [ ! -f "$1/install.json" ] || cmp -s "$1/install.json" "$2/install.json"
 }
 
 install_kit_home() {
   local pr kr new old nested
   pr=$(realpath_of "$PAYLOAD"); kr=$(realpath_of "$KH")
   if [ "$pr" = "$kr" ]; then say "Kit home $(disp "$KH") (reconfiguring in place)"; return 0; fi
+  if is_kit_home "$KH"; then save_edited_items "$KH" "$PAYLOAD"; fi
   act "install kit files ($KIT_VERSION) into $(disp "$KH")" || return 0
   mkdir -p "$(dirname "$KH")" || die "cannot create $(dirname "$KH")"
   new="$KH.new.$$"; old="$KH.old.$$"
   rm -rf "$new"; mkdir -p "$new" || die "cannot create $new"
-  cp -R "$PAYLOAD/." "$new/" || { rm -rf "$new"; die "cannot copy the kit into $new"; }
+  printf 'claude-kit home: incomplete copy\n' > "$new/$SENTINEL"     # first: a copy that stops half-way can be recognised
+  cp -R "$PAYLOAD/." "$new/" && rm -rf "$new/state" || { rm -rf "$new"; die "cannot copy the kit into $new"; }
   printf '%s\n' "$KIT_VERSION" > "$new/VERSION"
+  kit_item_sums "$new" > "$new/$SHIPPED"
   printf 'claude-kit home: managed by claude-kit and replaced on every update.\nrun %s\n' "$TS" > "$new/$SENTINEL"
   chmod +x "$new/bin/claude-kit" "$new/installer/setup-core.sh" "$new"/hooks/*.sh 2>/dev/null
-  if [ -d "$KH/state" ]; then mv "$KH/state" "$new/state" || { rm -rf "$new"; die "cannot carry over $KH/state"; }; fi
-  if [ -e "$KH" ]; then mv "$KH" "$old" || { [ -d "$new/state" ] && mv "$new/state" "$KH/state"; rm -rf "$new"; die "cannot replace $KH"; }; fi
-  mv "$new" "$KH" || { [ -d "$new/state" ] && [ -e "$old" ] && mv "$new/state" "$old/state"; [ -e "$old" ] && mv "$old" "$KH"; rm -rf "$new"; die "cannot move the new kit into $KH"; }
+  # Stopping anywhere below leaves the record in $KH or in $old, and recover_records finds it there.
+  if [ -d "$KH/state" ]; then carry_state "$KH/state" "$new/state" || { rm -rf "$new"; die "cannot carry over $KH/state"; }; fi
+  if [ ! -f "$new/state/install.json" ]; then     # from the first moment the new kit home can be uninstalled
+    mkdir -p "$new/state" && run_record > "$new/state/journal.jsonl" || { rm -rf "$new"; die "cannot write $new/state"; }
+  fi
+  if [ -e "$KH" ]; then mv "$KH" "$old" || { rm -rf "$new"; die "cannot replace $KH"; }; fi
+  mv "$new" "$KH" || { [ -e "$old" ] && [ ! -e "$KH" ] && mv "$old" "$KH"; rm -rf "$new"; die "cannot move the new kit into $KH"; }
   # Another process may have re-created $KH between the two renames; then mv nested the new kit inside it.
   nested="$KH/$(basename "$new")"
   if [ -e "$nested" ] || [ ! -f "$KH/installer/setup-core.sh" ] || ! grep -q "^run $TS\$" "$KH/$SENTINEL" 2>/dev/null; then
-    if [ -d "$nested" ]; then
-      [ -d "$nested/state" ] && [ -d "$old" ] && [ ! -e "$old/state" ] && mv "$nested/state" "$old/state"
-      rm -rf "$nested"
-    fi
+    rm -rf "$nested"
     die "kit home swap failed: $(disp "$KH") was re-created by another process during the update. The previous kit (with your install record) is kept at $(disp "$old"); no profile was changed. To restore it: move the stray $(disp "$KH") aside and rename $(disp "$old") back to $(disp "$KH") - or simply remove the stray directory and re-run the installer, which offers to restore it."
   fi
-  rm -rf "$old"
+  [ ! -e "$old" ] || remove_kit_home "$old"
+}
+
+# cursor_left: "path<TAB>count" of each Cursor hooks file that a 0.1.x install merged hooks into and that
+# still runs them. Cursor support was removed and those scripts are gone, so every such entry fails. The
+# file is only read: it is the user's, and the entries are theirs to remove.
+cursor_left() {
+  local m f n k mark
+  known_manifests | while IFS= read -r m; do
+    jq -r '(.originals // [])[] | objects | select(.kind == "cursor") | .path | strings | select(contains("\n") | not)' "$m" 2>/dev/null
+  done | LC_ALL=C sort -u | while IFS= read -r f; do
+    [ -f "$f" ] && [ -r "$f" ] || continue
+    n=0
+    for mark in "/.claude-kit/cursor/hooks/" "$KH/cursor/hooks/" "$(jq_win_form "$KH")/cursor/hooks/"; do
+      k=$(grep -oF -- "$mark" "$f" 2>/dev/null | wc -l | tr -d ' '); [ "$k" -gt "$n" ] && n="$k"
+    done
+    [ "$n" -eq 0 ] || printf '%s\t%s\n' "$f" "$n"
+  done
+}
+jq_win_form() { if real_windows && command -v cygpath >/dev/null 2>&1; then cygpath -m "$1"; else printf '%s' "$1"; fi; }
+cursor_fix() { printf 'delete the entries whose command contains "%s/cursor/hooks/"; keep your own' "$(jq_win_form "$KH")"; }
+cursor_notice() {
+  local f n
+  cursor_left | while IFS="$TAB" read -r f n; do
+    say "NOTE: claude-kit no longer supports Cursor. $(disp "$f") still has $n hook command(s) of the old kit, and the scripts they run are gone, so they fail in Cursor. The kit does not edit that file: $(cursor_fix)."
+  done
 }
 
 link_cli() {
@@ -1546,9 +1850,12 @@ EOF
   fi
   say ""
   SKIPPED=0
-  restore_leftover_kit_home
+  recover_records "$PAYLOAD"
   install_kit_home
   journal_start
+  while IFS= read -r p; do [ -z "$p" ] || { clean_tmp "$(realpath_of "$p")"; resume_share "$p"; }; done <<EOF
+$SELECTED
+EOF
   if [ "$MODE" = shared ]; then
     say "Primary $(disp "$PRIMARY"):"
     mk_profile_dir "$PRIMARY"
@@ -1580,14 +1887,15 @@ EOF
   fi
   link_cli
   if [ "$DRY" = 1 ]; then
-    say ""; say "Dry run: nothing was changed."; return 0
+    say ""; cursor_notice; say "Dry run: nothing was changed."; return 0
   fi
-  fold_journal || die "the install finished but the manifest could not be written; the journal $(disp "$JOURNAL") keeps the record"
+  fold_state "$KH/state" || die "the install finished but the manifest could not be written; the journal $(disp "$JOURNAL") keeps the record"
   JOURNAL=""
   say ""
   say "Done. claude-kit $KIT_VERSION is installed ($MODE mode, $n profile(s)). Start a new Claude Code session to load it."
   [ "$SKIPPED" -gt 0 ] && say "$SKIPPED item(s) were skipped because your own files use the same name (see SKIP lines above)."
   [ -n "$CLI_HINT" ] && say "$CLI_HINT"
+  cursor_notice
   return 0
 }
 
@@ -1653,18 +1961,55 @@ $ALLOWED
 EOF
   return 1
 }
+# kit_item_ok <type> <path> <hash>: a kit link or kit copy directly in <recorded profile>/{skills,commands,
+# agents}. That directory may itself be a symlink to a place outside the profile (a dotfiles repository):
+# the install wrote through it, so the uninstall must clean up through it.
+kit_item_ok() {
+  local p d k
+  has_dot_segment "$2" && return 1
+  case "$1" in link) [ -L "$2" ] && kit_item_owned "$2" || return 1 ;; copy) [ -n "$3" ] || return 1 ;; *) return 1 ;; esac
+  d=$(dirname "$2"); k=$(basename "$d")
+  in_list "$k" "$(printf '%s\n' $KIT_KINDS)" || return 1
+  while IFS= read -r p; do [ -n "$p" ] && [ "$d" = "$p/$k" ] && return 0; done < "$WORK/profiles.ok"
+  return 1
+}
 refuse_path() { say "  SKIP $(disp "$1"): outside every recorded profile and the kit home; manifest entry ignored"; }
 
+# UNDONE=1: something could not be undone, so the kit home (which holds the record) must stay
+UNDONE=0
+undo_failed() { [ "$DRY" = 1 ] || { warn "$1"; UNDONE=1; }; }
 restore_backup() { # path backup
   [ -n "$2" ] || return 0
   path_ok "$2" || { refuse_path "$2"; return 0; }   # a share-link / junction / import backup
-  if [ ! -e "$2" ] && [ ! -L "$2" ]; then say "  backup $(disp "$2") is gone; nothing to restore"; return 0; fi
-  if [ -e "$1" ] || [ -L "$1" ]; then say "  kept $(disp "$2"): $(disp "$1") exists again"; return 0; fi
+  if ! on_disk "$2"; then say "  backup $(disp "$2") is gone; nothing to restore"; return 0; fi
+  if [ "$DRY" = 1 ]; then act "restore $(disp "$1") from $(disp "$2")"; return 0; fi
+  if on_disk "$1"; then say "  kept $(disp "$2"): $(disp "$1") exists again"; return 0; fi
   if ask "Restore $(disp "$2") -> $(disp "$1")?" y; then
-    act "restore $(disp "$1") from $(disp "$2")" && mv "$2" "$1"
+    act "restore $(disp "$1") from $(disp "$2")" && { mv "$2" "$1" || undo_failed "cannot restore $1 from $2"; }
   else
     say "  left $(disp "$2") in place"
   fi
+}
+
+# undo_share <type> <path> <target> <backup>: removes what the kit put there and restores the original. An
+# earlier uninstall (or install) may have stopped in between: then the path is empty and only the backup
+# is left, and that one is restored too.
+undo_share() {
+  local is=0
+  if is_share_item "$1" "$2" "$3"; then is=1
+  elif [ "$1" = junction ] && real_windows && [ -d "$2" ] && [ ! -L "$2" ]; then
+    # Windows may show a junction as a plain directory. With its backup gone from disk, the directory is
+    # the user's own: already restored, or never moved aside
+    { [ -z "$4" ] || on_disk "$4"; } && is=1
+  fi
+  if [ "$is" = 1 ]; then
+    case "$1" in
+      share-link) act "remove shared link $(disp "$2")" && { rm -f "$2" || undo_failed "cannot remove $2"; } ;;
+      junction) act "remove junction $(disp "$2")" && remove_junction "$2" ;;
+      import-file) act "remove import file $(disp "$2")" && { rm -f "$2" || undo_failed "cannot remove $2"; } ;;
+    esac
+    restore_backup "$2" "$4"
+  elif [ -n "$4" ] && on_disk "$4"; then restore_backup "$2" "$4"; fi
 }
 
 # unmerge_original <path> <backup> <kind> [strip-only]
@@ -1725,11 +2070,22 @@ owner_profile() {
   dirname "$(dirname "$1")"
 }
 
+kit_home_emptied() { # 0 when an uninstall removed everything but the marker (and maybe session state)
+  [ -f "$KH/$SENTINEL" ] && [ ! -f "$MANIFEST" ] && [ ! -f "$KH/state/journal.jsonl" ] \
+    && [ -z "$(ls -A "$KH" | grep -vxF -e "$SENTINEL" -e state)" ]
+}
 do_uninstall() {
   ensure_jq
-  if [ -f "$KH/state/journal.jsonl" ] && [ "$DRY" != 1 ]; then
-    say "Folding the journal of an unfinished run into the manifest first."
-    fold_journal || die "cannot read $(disp "$KH/state/journal.jsonl"). Nothing was changed."
+  if kit_home_emptied; then   # an uninstall stopped at its very last step
+    act "remove the emptied kit home $(disp "$KH")" && rm -rf "$KH"
+    say "claude-kit was already uninstalled."; return 0
+  fi
+  recover_records "" force
+  if [ -n "$LEFTOVERS" ]; then
+    if [ "$DRY" != 1 ]; then
+      merge_leftovers "$KH/state/journal.jsonl"
+      fold_state "$KH/state" || die "cannot merge the install record of an interrupted run. Nothing was changed."
+    elif [ ! -f "$MANIFEST" ]; then MANIFEST=$(printf '%s\n' "$LEFTOVERS" | tail -n 1); fi
   fi
   [ -f "$MANIFEST" ] || die "no claude-kit install found ($(disp "$MANIFEST") is missing). Nothing was changed."
   jq -e . "$MANIFEST" >/dev/null 2>&1 || die "$(disp "$MANIFEST") is not valid JSON. Nothing was changed."
@@ -1756,28 +2112,25 @@ EOF
     ask "Remove claude-kit (managed blocks, kit hooks, kit links) from these profiles?" n || die "cancelled; nothing changed"
   fi
   build_allowed
+  # 0. the user's edits to linked kit items live in the kit home, which is removed at the end
+  if is_kit_home "$KH"; then save_edited_items "$KH" ""; fi
   # 1. links / copies / share links / import files (newest first; one record per path)
   NOTNLREC='select(([.path, .target, .backup, .hash] | map(select(type == "string" and test("\n"))) | length) == 0) | select((.path | type) == "string")'
   jq -r "(.created // []) | reverse | .[] | $NOTNLREC | select(.type != \"dir\") | [.type, .path, (.target // \"\"), (.backup // \"\"), (.hash // \"\")] | join(\"\\u001f\")" "$MANIFEST" > "$WORK/created.tsv"
   while IFS="$US" read -r t p g b h; do
     [ -n "$p" ] || continue
-    if ! path_ok "$p"; then
+    if ! path_ok "$p" && ! kit_item_ok "$t" "$p" "$h"; then
       if [ "$t" = link ] && path_ok "$p" cli-link; then :; else refuse_path "$p"; continue; fi
     fi
     case "$t" in
       link|copy)
         if [ -L "$p" ]; then
-          if [ "$(readlink "$p")" = "$g" ] || kit_item_owned "$p"; then act "remove kit link $(disp "$p")" && rm -f "$p"; fi
+          if [ "$(readlink "$p")" = "$g" ] || kit_item_owned "$p"; then act "remove kit link $(disp "$p")" && { rm -f "$p" || undo_failed "cannot remove $p"; }; fi
         elif [ "$t" = copy ] && [ -e "$p" ]; then
-          if [ -n "$h" ] && [ "$(copy_hash "$p")" = "$h" ]; then act "remove kit copy $(disp "$p")" && rm -rf "$p"
+          if [ -n "$h" ] && [ "$(copy_hash "$p")" = "$h" ]; then act "remove kit copy $(disp "$p")" && { rm -rf "$p" || undo_failed "cannot remove $p"; }
           else keep_edited "$p" "$(owner_profile "$p")" "$(basename "$(dirname "$p")")/$(basename "$p")"; fi
         fi ;;
-      share-link)
-        if [ -L "$p" ] && [ "$(readlink "$p")" = "$g" ]; then act "remove shared link $(disp "$p")" && rm -f "$p"; restore_backup "$p" "$b"; fi ;;
-      junction)
-        if [ -L "$p" ] || [ -d "$p" ]; then act "remove junction $(disp "$p")" && remove_junction "$p"; restore_backup "$p" "$b"; fi ;;
-      import-file)
-        if [ -f "$p" ] && [ "$(cat "$p")" = "$g" ]; then act "remove import file $(disp "$p")" && rm -f "$p"; restore_backup "$p" "$b"; fi ;;
+      share-link|junction|import-file) undo_share "$t" "$p" "$g" "$b" ;;
     esac
   done < "$WORK/created.tsv"
   # 2. files the kit merged into
@@ -1789,30 +2142,38 @@ EOF
     case "$k" in claude-md|settings) ;; *) say "  SKIP $(disp "$p"): recorded by an older claude-kit (kind \"$k\"), not handled by this version; left untouched"; continue ;; esac
     path_ok "$p" || { refuse_path "$p"; continue; }
     [ -z "$b" ] || path_ok "$b" || b=""
-    unmerge_original "$p" "$b" "$k"
+    unmerge_original "$p" "$b" "$k" || undo_failed "cannot take the kit content out of $p"
   done < "$WORK/orig.tsv"
   # 3. kit content left in profile files the manifest did not record (e.g. restored backups)
   while IFS= read -r p; do
     [ -n "$p" ] || continue
-    [ -L "$p/CLAUDE.md" ] || unmerge_original "$p/CLAUDE.md" "" claude-md only
-    [ -L "$p/settings.json" ] || unmerge_original "$p/settings.json" "" settings only
+    clean_tmp "$p"
+    [ -L "$p/CLAUDE.md" ] || unmerge_original "$p/CLAUDE.md" "" claude-md only || undo_failed "cannot take the kit content out of $p/CLAUDE.md"
+    [ -L "$p/settings.json" ] || unmerge_original "$p/settings.json" "" settings only || undo_failed "cannot take the kit content out of $p/settings.json"
   done < "$WORK/profiles.ok"
   # 4. directories the kit created (only when empty), deepest first
   jq -r "(.created // []) | map($NOTNLREC | select(.type == \"dir\")) | sort_by(.path | length) | reverse | .[].path" "$MANIFEST" > "$WORK/dirs.txt"
   while IFS= read -r p; do
-    [ -n "$p" ] && [ -d "$p" ] || continue
+    [ -n "$p" ] && [ -d "$p" ] && [ ! -L "$p" ] || continue
     path_ok "$p" || { refuse_path "$p"; continue; }
     if [ -z "$(ls -A "$p" 2>/dev/null)" ]; then act "remove empty $(disp "$p")/" && rmdir "$p"; else say "  kept $(disp "$p")/ (not empty)"; fi
   done < "$WORK/dirs.txt"
+  # originals set aside by an earlier run that were not the ones to restore (see plan_aside)
+  jq -r "(.backups // [])[] | $NOTNL | select(contains(\"/.claude-kit-backups/\") | not)" "$MANIFEST" > "$WORK/kept.txt"
+  while IFS= read -r p; do on_disk "$p" && say "  kept $(disp "$p"): an earlier original of yours"; done < "$WORK/kept.txt"
+  cursor_notice
+  if [ "$UNDONE" = 1 ]; then
+    die "not everything could be undone (see the warnings above). The kit home $(disp "$KH") and its install record stay: fix the cause and run the uninstall again."
+  fi
   # 5. the kit home itself, last - only a directory the kit created, never HOME or above it
   case "$HOME_REAL/" in "$(realpath_of "$KH")/"*) die "refusing to remove $(disp "$KH"): it is HOME or contains it" ;; esac
   if is_kit_home "$KH"; then
-    act "remove the kit home $(disp "$KH")" && rm -rf "$KH"
+    act "remove the kit home $(disp "$KH")" && remove_kit_home "$KH"
   else
     say "  kept $(disp "$KH"): no $SENTINEL marker, so it was not created by claude-kit"
   fi
   [ "$DRY" = 1 ] && { say "Dry run: nothing was changed."; return 0; }
-  say "claude-kit was removed. Backups made by the kit stay in each profile's .claude-kit-backups/ (safe to delete)."
+  say "claude-kit was removed. Backups made by the kit stay in each profile's .claude-kit-backups/ (safe to delete, except items you edited: they are only there)."
 }
 
 # ---------------------------------------------------------------- status / doctor
@@ -1902,6 +2263,10 @@ EOF
       copy) [ -e "$p" ] || prob "kit copy $(disp "$p") missing" "re-run the installer" ;;
     esac
   done < "$WORK/dc.tsv"
+  cursor_left > "$WORK/cursor.tsv"
+  while IFS="$TAB" read -r f n; do
+    prob "$(disp "$f") still runs $n hook command(s) of the Cursor support that was removed; their scripts are gone" "$(cursor_fix)"
+  done < "$WORK/cursor.tsv"
   if [ "$problems" -eq 0 ]; then say "doctor: all checks passed"; return 0; fi
   say "doctor: $problems problem(s) found"; return 1
 }

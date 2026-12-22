@@ -152,4 +152,70 @@ if [ "$(id -u)" != 0 ] && case "${OSTYPE:-}" in msys*|cygwin*) false ;; esac; th
   assert_tree_same "read-only agents dir: nothing changed" "$before" "$(tree "$H")"
 fi
 
+# ---------------------------------------------------------------- 9. where and how the user's own agent may be written
+case "${OSTYPE:-}" in msys*|cygwin*) WIN=1 ;; *) WIN=0 ;; esac
+own_found() { # <label> : after the fixture is in place
+  before=$(tree "$H")
+  run_inst --all --yes
+  check "own agent, $1: the kit agent is not added" test ! -e "$P/agents/$A" -a ! -L "$P/agents/$A"
+  assert_has "own agent, $1: reported as skipped" "$OUT" "SKIP agents/$A"
+  check "own agent, $1: the other kit agents are" test -e "$P/agents/bug-hunter.md"
+  run_inst --uninstall --yes
+  assert_tree_same "own agent, $1: uninstall leaves HOME byte-identical" "$before" "$(tree "$H" skip)"
+}
+fresh_agents() { new_home "agents form"; P="$H/.claude"; mkdir -p "$P/agents"; printf '{}\n' > "$P/settings.json"; }
+fresh_agents; printf -- '---\nname: verifier # my own\ndescription: mine\n---\nx\n' > "$P/agents/zz.md"; own_found "name with a comment"
+fresh_agents; printf -- '---\nname: '"'verifier'"' # my own\n---\nx\n' > "$P/agents/zz.md"; own_found "quoted name with a comment"
+fresh_agents; printf '\357\273\277---\nname: verifier\n---\nx\n' > "$P/agents/zz.md"; own_found "byte order mark"
+fresh_agents; printf -- '---\ndescription: caf\351 \377\nname: verifier\n---\nx\n' > "$P/agents/zz.md"; own_found "bytes that are not UTF-8"
+if [ "$WIN" = 0 ]; then
+  fresh_agents; mkdir -p "$H/dot files/team"; printf -- '---\nname: verifier\n---\nx\n' > "$H/dot files/team/qa.md"; ln -s "$H/dot files/team" "$P/agents/team"; own_found "in a symlinked directory"
+  fresh_agents; printf -- '---\nname: verifier\n---\nx\n' > "$P/agents/zz.md"; ln -s /nonexistent/a.md "$P/agents/a.md"; mkdir "$P/agents/dir.md"; own_found "next to a broken link"
+  if [ "$(id -u)" != 0 ]; then
+    fresh_agents; printf -- '---\nname: verifier\n---\nx\n' > "$P/agents/zz.md"; printf 'secret\n' > "$P/agents/a.md"; chmod 000 "$P/agents/a.md"; own_found "next to an unreadable file"
+  fi
+fi
+fresh_agents; printf -- '---\nname: verifier-two\n---\nx\n' > "$P/agents/zz.md"; printf -- '---\nname: "#verifier"\n---\nx\n' > "$P/agents/zy.md"
+run_inst --all --yes
+check "own agent: a longer or different name is another agent" test -e "$P/agents/$A"
+
+# the user's agent arrives after the kit was installed: the kit one makes way
+for m in links copies; do
+  X=""; [ "$m" = copies ] && X="CLAUDE_KIT_FORCE_NO_SYMLINK=1"
+  new_home "agents later $m"; P="$H/.claude"
+  XENV="$X" run_inst --all --yes
+  printf -- '---\nname: verifier\n---\nmine\n' > "$P/agents/my-verifier.md"
+  XENV="$X" run_inst --all --yes
+  check "own agent added later ($m): the kit agent is removed" test ! -e "$P/agents/$A" -a ! -L "$P/agents/$A"
+  assert_has "own agent added later ($m): and reported" "$OUT" "your own ~/.claude/agents/my-verifier.md already defines the agent"
+  assert_eq "own agent added later ($m): no record of it" "" "$(recorded "$P/agents/$A")"
+  run_cli doctor; assert_eq "own agent added later ($m): doctor exit 0" 0 "$RC"
+done
+new_home "agents later edited"; P="$H/.claude"
+XENV="CLAUDE_KIT_FORCE_NO_SYMLINK=1" run_inst --all --yes
+printf 'my edit\n' >> "$P/agents/$A"; printf -- '---\nname: verifier\n---\nmine\n' > "$P/agents/my-verifier.md"
+XENV="CLAUDE_KIT_FORCE_NO_SYMLINK=1" run_inst --all --yes
+assert_eq "own agent added later: an edited kit copy is kept in the backups" "my edit" "$(tail -n 1 "$(find "$P/.claude-kit-backups" -path "*/agents/$A" | head -1)" 2>/dev/null)"
+
+# ---------------------------------------------------------------- 10. skills, commands, agents are links to a directory elsewhere
+if [ "$WIN" = 0 ]; then
+  for m in links copies; do
+    X=""; [ "$m" = copies ] && X="CLAUDE_KIT_FORCE_NO_SYMLINK=1"
+    new_home "agents dotfiles $m"; P="$H/.claude"; mkdir -p "$P"; printf '{}\n' > "$P/settings.json"
+    for k in skills commands agents; do mkdir -p "$H/dot files/$k"; ln -s "$H/dot files/$k" "$P/$k"; done
+    printf 'mine\n' > "$H/dot files/agents/mine.md"; before=$(tree "$H")
+    XENV="$X" run_inst --all --yes
+    check "dotfiles ($m): installed through the link" test -e "$H/dot files/agents/$A"
+    run_cli uninstall --yes
+    assert_eq "dotfiles ($m): uninstall exit 0" 0 "$RC"
+    assert_tree_same "dotfiles ($m): uninstall cleans up through the link, HOME byte-identical" "$before" "$(tree "$H" skip)"
+  done
+  # a record that names a place next to the profile, without such a link, is still refused
+  new_home "agents tampered"; P="$H/.claude"; run_inst --all --yes
+  mkdir -p "$H/else/agents"; ln -s "$KH/agents/$A" "$H/else/agents/$A"
+  "$REAL_JQ" --arg p "$H/else/agents/$A" --arg g "$KH/agents/$A" '.created += [{type: "link", path: $p, target: $g}]' "$KH/state/install.json" > "$T/m.json" && cp "$T/m.json" "$KH/state/install.json"
+  run_inst --uninstall --yes
+  check "dotfiles: a recorded path outside every profile is not touched" test -L "$H/else/agents/$A"
+fi
+
 finish
