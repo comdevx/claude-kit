@@ -1,6 +1,8 @@
 #!/bin/bash
 # claude-kit shared helpers. Sourced by every hook. Bash 3.2 compatible (macOS /bin/bash).
 # Never prints anything by itself.
+# Everything a hook writes (edit log, transcript extracts, verdict log) is private to the user.
+umask 077
 
 KIT_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 : "${KIT_ROOT:=$(cd "$KIT_LIB_DIR/.." && pwd)}"

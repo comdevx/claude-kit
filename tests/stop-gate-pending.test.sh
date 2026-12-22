@@ -1,12 +1,12 @@
 #!/bin/bash
 # stop-gate.sh pending-background allow: when the only unverified source edits come from background
 # subagents that are still running (async launch in the transcript, no task-notification since), the
-# main session made no source edit, and its final message says verification is pending, the gate allows
-# WITHOUT calling the verifier and WITHOUT moving the watermark. Any other shape (main edit, finished or
-# foreground agent, no pending statement, any success / completion word - negated or not -, any
+# main session made no source edit, and its final message says verification is pending and nothing else, the
+# gate allows WITHOUT calling the verifier and WITHOUT moving the watermark. Any other shape (main edit,
+# finished or foreground agent, no pending statement, any word outside the small pending vocabulary, any
 # text that is not English, or pending wording only outside the assistant's own text blocks) calls a child: the dedicated
 # pending judge when every edit is from a still-running background agent, else the full verifier. The
-# child here is a fake that answers $FAKE_VERDICT (default DENY) and records its arguments.
+# child here is a fake that answers $FAKE_VERDICT (default DENY) and records its arguments and its stdin.
 # Opt-in live test (real lean child, real model, costs tokens): STOP_GATE_LIVE=1.
 # Run against any kit tree:  KIT_TEST_REPO=~/.claude-kit bash <this file>
 LIVE_HOME="$HOME"; LIVE_USER="${USER:-}"; LIVE_CFG="${CLAUDE_CONFIG_DIR:-}"   # helpers.sh unsets CLAUDE_CONFIG_DIR; $USER is reused below
@@ -16,7 +16,7 @@ FB="$T/fb"; mkdir -p "$FB"
 cat > "$FB/claude" <<'FAKE'
 #!/bin/sh
 : > "$FAKE_OUT/called"; : > "$FAKE_OUT/args"; for a in "$@"; do printf '[%s]\n' "$a" >> "$FAKE_OUT/args"; done
-cat > /dev/null; [ -n "$FAKE_RC" ] && exit "$FAKE_RC"; echo "${FAKE_VERDICT:-DENY: fake verifier says unverified}"
+cat > "$FAKE_OUT/stdin"; [ -n "$FAKE_RC" ] && exit "$FAKE_RC"; echo "${FAKE_VERDICT:-DENY: fake verifier says unverified}"
 FAKE
 chmod +x "$FB/claude"
 
@@ -58,7 +58,7 @@ for mode in $MODES; do
   assert_has "[$mode] pending: names the pending agents" "$OUT" "aaa111"
   assert_not_has "[$mode] pending: no block" "$OUT" '"decision":"block"'
   assert_eq "[$mode] pending: watermark NOT moved (edits judged later)" no "$GATE"
-  # 2. the word lists are English: a message in another language goes to the judge, which reads any language
+  # 2. the fast path knows a few English words only: a message in another language goes to the judge, which reads any language
   FAKE_VERDICT="ALLOW: pending" go "$BG2" "$(launch aaa111; launch bbb222; final "検証は保留中です。verifier の報告を待っています。")"
   assert_eq "[$mode] pending in another language: the judge decides" judge "$KIND"
   assert_has "[$mode] pending in another language: its ALLOW is honored" "$OUT" "ALLOW(pending-background)"
@@ -96,12 +96,26 @@ for mode in $MODES; do
   OUT=$(printf '{"session_id":"s1","transcript_path":"%s","stop_hook_active":false}' "$T/tr.jsonl" | env PATH="$FB:$([ "$mode" = nojq ] && echo "$NOJQ_BIN" || echo "$PATH")" HOME="$HOME_T" CLAUDE_KIT_STATE="$STATE" FAKE_OUT="$T/out" "$BASH_BIN" "$H/stop-gate.sh" 2>/dev/null)
   [ -f "$T/out/called" ] && pass "[$mode] later stop after agents finished: verifier called" || fail "[$mode] later stop after agents finished: verifier called" "not called: $OUT"
 
-  # 11. controls: the bare pending statements allow, and so do words that only contain a vocabulary
-  #     stem inside another word (network, framework, bypass, abandoned, notes)
+  # 11. controls: statements that only say who is running and what is pending allow without a child call
   for m in "$BASEP" "Two agents are running — in the background… “${BASEP}” • it’s their turn." \
-    "Agents for the network and framework code run in the background; the bypass path is abandoned. Verification is pending on them." \
-    "Release notes are pending review by the background agents."; do
+    "2 agents are still running; verification is pending until the verifiers report." \
+    "I launched the implementer agents. Their changes are pending review by the reviewer." \
+    "**Verification is in progress.** I'm waiting for the background agents."; do
     msg_case "allow: $m" no "$(launch aaa111; final "$m")"
+  done
+  #     any other word sends the message to the judge, also when it is harmless (one call, never a claim let through)
+  for m in "Agents for the network and framework code run in the background; the bypass path is abandoned. Verification is pending on them." \
+    "Release notes are pending review by the background agents."; do
+    FAKE_VERDICT="ALLOW: pending" go "1 aaa111 /w/a.ts" "$(launch aaa111; final "$m")"
+    assert_eq "[$mode] unknown words [$m]: the judge decides" judge "$KIND"
+    assert_has "[$mode] unknown words [$m]: its ALLOW is honored" "$OUT" "ALLOW(pending-background)"
+  done
+  #     success claims without any of the usual success words
+  for w in "The payout bug is gone and everything is ready to ship with zero failures." "No failures in the test run." \
+    "Shipped. The new rule behaves as expected." "All is well." "We'll ship: all is well." "The code is on main." "The changes are in." \
+    "Tests 5/5." "12 tests, 0 failures." "Both changes work." "The tests ran." "100% on the tests." "We have it." "All tests are a go." \
+    "Nailed it." "The agents are ready." "The tests were pending." "All set." "Landed." "LGTM." "The checks are +1."; do
+    msg_case "claim [$w]" yes "$(launch aaa111; final "$w $BASEP")"
   done
   # 12. one fixture per success / completion alternative (and per negated-pending alternative): each
   #     message is an otherwise-allowed pending statement that contains exactly one alternative, so
@@ -144,7 +158,7 @@ for mode in $MODES; do
   msg_case "claim in another language written as unicode escapes" yes "$(launch aaa111; final "\\u5b8c\\u4e86 $BASEP")"
   msg_case "ASCII claim written as a unicode escape" yes "$(launch aaa111; final "The work is \\u0064one. $BASEP")"
   msg_case "claim inside escaped quotes" yes "$(launch aaa111; final "The agent said \\\"tests pass\\\". $BASEP")"
-  msg_case "escaped quotes before the pending statement" no "$(launch aaa111; final "The agents said \\\"hello\\\". $BASEP Path C:\\\\")"
+  msg_case "escaped quotes before the pending statement, escaped backslash at the end" no "$(launch aaa111; final "The agents are \\\"still running\\\". $BASEP \\\\")"
   msg_case "text key before type key: claim" yes "$(launch aaa111; printf '{"type":"assistant","message":{"content":[{"text":"Tests pass. %s","type":"text"}]}}\n' "$BASEP")"
   msg_case "text key before type key: pending" no "$(launch aaa111; printf '{"type":"assistant","message":{"content":[{"text":"%s","type":"text"}]}}\n' "$BASEP")"
   msg_case "string content: claim" yes "$(launch aaa111; printf '{"type":"assistant","message":{"content":"Tests pass. %s"}}\n' "$BASEP")"
@@ -160,7 +174,8 @@ for mode in $MODES; do
   assert_eq "[$mode] judge: a pending message in another language goes to the judge, not the verifier" judge "$KIND"
   assert_has "[$mode] judge: prompt names agent aaa111" "$PROMPT" "aaa111"
   assert_has "[$mode] judge: prompt names agent bbb222" "$PROMPT" "bbb222"
-  assert_has "[$mode] judge: prompt contains the final text" "$PROMPT" "$OTHER"
+  assert_eq "[$mode] judge: stdin is the final text as one JSON string" "$OTHER" "$("$REAL_JQ" -r . "$T/out/stdin" 2>/dev/null)"
+  assert_not_has "[$mode] judge: no message text in the arguments" "$ARGS" "verifier の報告を待っています"
   assert_not_has "[$mode] judge: prompt has no transcript JSON" "$PROMPT" '"tool_use"'
   assert_has "[$mode] judge ALLOW honored" "$OUT" "ALLOW(pending-background)"
   assert_has "[$mode] judge ALLOW: reason relayed" "$OUT" "says verification is pending"
