@@ -700,6 +700,7 @@ rec_original() { # path backup-or-empty kind
   jrec "$(jq -cn --arg p "$1" --arg b "$2" --arg k "$3" '{rec: "original", path: $p, backup: (if $b == "" then null else $b end), kind: $k}')"
 }
 rec_backup() { jrec "$(jq -cn --arg p "$1" '{rec: "backup", path: $p}')"; }
+rec_removed() { jrec "$(jq -cn --arg p "$1" '{rec: "removed", path: $p}')"; }   # drop the created entry for a path
 known_manifests() { [ -f "$MANIFEST" ] && printf '%s\n' "$MANIFEST"; [ -n "$LEFTOVER_MANIFEST" ] && [ -f "$LEFTOVER_MANIFEST" ] && printf '%s\n' "$LEFTOVER_MANIFEST"; return 0; }
 old_has_original() {
   local m
@@ -786,7 +787,9 @@ fold_journal() {
         cursor_dir: (if ($r | has("cursor_dir")) then $r.cursor_dir else ($o.cursor_dir // "") end),
         no_cli: (if ($r | has("no_cli")) then $r.no_cli else ($o.no_cli // false) end),
         bin_dir: (if ($r | has("bin_dir")) then $r.bin_dir else ($o.bin_dir // "") end),
-        created: ((($o.created // []) + [$J[] | select(.rec == "created") | del(.rec)]) | newest_per_path),
+        created: (([$J[] | select(.rec == "removed") | .path]) as $rm
+                  | ((($o.created // []) + [$J[] | select(.rec == "created") | del(.rec)]) | newest_per_path)
+                  | map(select(.path as $q | $rm | index($q) | not))),
         originals: ((($o.originals // []) + [$J[] | select(.rec == "original") | del(.rec)]) | first_per_path),
         backups: ((($o.backups // []) + [$J[] | select(.rec == "backup") | .path]) | uniq),
         updated_at: $now }' "$j" > "$WORK/manifest.json" || { warn "cannot fold $j into the manifest; it is kept for the next run"; return 1; }
@@ -1207,6 +1210,37 @@ EOF
   return 1
 }
 
+# prune_kit_items <dir> <kind>: links/copies the kit made in <dir> for items that are no longer in the
+# payload (a renamed or removed skill/command). A link into the kit home or an unmodified kit copy is
+# removed, an edited copy is kept as a backup, anything else the user put there is left untouched; the
+# manifest entry is dropped in every case (also when the path is already gone).
+prune_kit_items() {
+  local dir="$1" kind="$2" m t p h name
+  while IFS= read -r m; do
+    [ -n "$m" ] || continue
+    jq -r --arg d "$dir" '(.created // [])[] | select((.type == "link" or .type == "copy") and (.path | type) == "string")
+      | select(.path | startswith($d + "/")) | select((.path | ltrimstr($d + "/")) | (contains("/") or contains("\n")) | not)
+      | [.type, .path, (.hash // "")] | join("\u001f")' "$m" 2>/dev/null
+  done > "$WORK/prune.tsv" <<EOF
+$(known_manifests)
+EOF
+  while IFS="$US" read -r t p h; do
+    [ -n "$p" ] || continue
+    name=${p#"$dir"/}
+    [ -e "$PAYLOAD/$kind/$name" ] && continue   # still shipped: the install loop handles it
+    if [ -L "$p" ]; then
+      if kit_item_owned "$p"; then act "remove old kit $kind link $(disp "$p") (no longer in the kit)" && rm -f "$p"
+      else say "  kept $(disp "$p"): not a link into the kit"; fi
+    elif [ -e "$p" ]; then
+      if [ "$t" = copy ] && [ -n "$h" ]; then
+        if [ "$(copy_hash "$p")" = "$h" ]; then act "remove old kit $kind copy $(disp "$p") (no longer in the kit)" && rm -rf "$p"
+        else keep_edited "$p" "${dir%/*}" "$kind/$name"; fi
+      else say "  kept $(disp "$p"): not made by the kit"; fi
+    fi
+    rec_removed "$p"
+  done < "$WORK/prune.tsv"
+}
+
 link_kit_items() { # profile kind(skills|commands)
   local p="$1" kind="$2" dir real src name dst target made=0 linked=0 h oldh
   dir="$p/$kind"
@@ -1256,6 +1290,7 @@ link_kit_items() { # profile kind(skills|commands)
     fi
     made=$((made + 1))
   done
+  prune_kit_items "$dir" "$kind"
   if [ "$made" -gt 0 ]; then
     local verb=link done_verb=linked note=""
     can_symlink || { verb=copy; done_verb=copied; note=" (symlinks unavailable)"; }

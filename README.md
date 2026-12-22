@@ -187,8 +187,8 @@ path to use.
 
 ## Automatic code vs non-code detection
 
-The always-on rules are short. The coding rules (tests, delegation, mockup gate, stop-gate
-contract) are injected only once per session, and only when the session shows a code signal:
+The always-on rules are short. The coding rules (tests, delegation, mockup gate, product review
+checkpoints, native app verification, stop-gate contract) are injected only once per session, and only when the session shows a code signal:
 the first edit of a source file (or a shell command that writes one, such as `> file.ts`, `tee`,
 `sed -i`, `cp`/`mv` onto a source path), in the main session or in a subagent. A chat about writing,
 planning or research never pays for the coding rules, and a coding session picks them up

@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# Structure checks for the shipped skills and rules: MANIFEST coverage, SKILL.md frontmatter,
+# rule size cap. KIT_CONTENT_ROOT overrides the tree under test (used to prove the checks bite).
+set -u
+ROOT="${KIT_CONTENT_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+SETUP="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/installer/setup-core.sh"
+fail=0
+res() { # name, problems
+  if [ -z "$2" ]; then echo "PASS: $1"; else echo "FAIL: $1"; printf '%s\n' "$2" | sed 's/^/    /'; fail=1; fi
+}
+
+# MANIFEST rows: "name<TAB>included-cell"
+rows=$(awk -F'|' '/^\| / && $2 !~ /^ *(Name|---)/ { n=$2; i=$(NF-1); gsub(/^ +| +$/,"",n); gsub(/^ +| +$/,"",i); print n "\t" i }' "$ROOT/skills/MANIFEST.md")
+
+# a. manifest coverage
+p=""
+for d in "$ROOT"/skills/*/; do
+  [ -f "$d/SKILL.md" ] || continue
+  n=$(basename "$d")
+  line=$(printf '%s\n' "$rows" | awk -F'\t' -v n="$n" '$1 == n { print $2; exit }')
+  case "$line" in
+    yes*) ;;
+    "") p="$p
+skills/$n has no MANIFEST row" ;;
+    *) p="$p
+skills/$n MANIFEST row is not Included yes ($line)" ;;
+  esac
+done
+while IFS="$(printf '\t')" read -r n inc; do
+  case "$inc" in yes*) ;; *) continue ;; esac
+  if [ ! -f "$ROOT/skills/$n/SKILL.md" ] && [ ! -f "$ROOT/commands/$n.md" ]; then
+    p="$p
+MANIFEST says $n is included but neither skills/$n/SKILL.md nor commands/$n.md exists"
+  fi
+done <<EOF
+$rows
+EOF
+res "skills and commands match MANIFEST.md" "${p#
+}"
+
+# b. frontmatter
+p=""
+for f in "$ROOT"/skills/*/SKILL.md; do
+  [ -f "$f" ] || continue
+  n=$(basename "$(dirname "$f")")
+  fm=$(awk 'NR==1 { if ($0 != "---") exit; next } /^---[[:space:]]*$/ { exit } { print }' "$f")
+  if [ -z "$fm" ]; then p="$p
+$n: no YAML frontmatter"; continue; fi
+  nm=$(printf '%s\n' "$fm" | sed -n 's/^name:[[:space:]]*//p' | head -1 | tr -d '\r"'"'"' ')
+  [ "$nm" = "$n" ] || p="$p
+$n: frontmatter name is '$nm'"
+  desc=$(printf '%s\n' "$fm" | awk '
+    /^description:/ { on=1; s=$0; sub(/^description:[[:space:]]*/, "", s); if (s !~ /^[>|][-+]?[[:space:]]*$/) out=s; next }
+    on && /^[^[:space:]]/ { on=0 }
+    on { l=$0; sub(/^[[:space:]]+/, "", l); out = (out == "" ? l : out " " l) }
+    END { print out }')
+  if [ -z "$desc" ]; then p="$p
+$n: no description"; continue; fi
+  len=$(printf '%s' "$desc" | LC_ALL=en_US.UTF-8 wc -m | tr -d ' ')
+  [ "$len" -le 1024 ] || p="$p
+$n: description is $len chars (max 1024)"
+done
+res "SKILL.md frontmatter (name matches dir, description <= 1024)" "${p#
+}"
+
+# c. rule size cap, counted like the doctor's char_count
+cap=$(sed -n 's/^RULE_CAP=\([0-9][0-9]*\).*/\1/p' "$SETUP" | head -1)
+p=""
+[ -n "$cap" ] || p="RULE_CAP not found in installer/setup-core.sh"
+for f in "$ROOT"/rules/*.md; do
+  [ -f "$f" ] || continue
+  n=$(wc -c < "$f" | tr -d ' ')
+  if [ -n "$cap" ] && [ "$n" -gt "$cap" ]; then
+    c=$(LC_ALL=en_US.UTF-8 wc -m < "$f" 2>/dev/null | tr -d ' ')
+    [ -n "$c" ] && [ "$c" -lt "$n" ] && n="$c"
+  fi
+  [ -z "$cap" ] || [ "$n" -le "$cap" ] || p="$p
+rules/$(basename "$f") is $n chars, over the $cap cap"
+done
+res "rules/*.md within RULE_CAP" "${p#
+}"
+
+exit "$fail"

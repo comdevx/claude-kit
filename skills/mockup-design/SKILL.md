@@ -30,14 +30,18 @@ buildable on that DOM.
 
 ## Step 2: Build the mockup (the contract)
 
+**First, product review:** when the jobs-review skill is installed, its intake
+checkpoint (or define, for a new app) runs before anything is built; build only what
+passed it or what the owner approved over it.
+
 **Case A — modifying existing UI:** replicate the actual component using its real
 CSS/tokens. **Case B — new feature:** write it in the project's framework, naming
 and tokens, as if it were the real implementation living in `docs/mockups/`.
 
 Rules that make the mockup verifiable (all mandatory):
 
-1. **Real viewport, real scale.** The window/screen frame in the mockup is sized at
-   the real target viewport (e.g. 812×375 landscape phone), not a decorative
+1. **Real viewport, real scale.** Each window/screen frame is sized at its real
+   target viewport (e.g. 812×375 landscape phone), not a decorative
    620×320 "phone" bezel. Page chrome (dark page background, headings, Option A/B
    galleries, notes) is fine, but the frame itself must be one element that
    contains exactly the UI being specified.
@@ -51,14 +55,33 @@ Rules that make the mockup verifiable (all mandatory):
 4. **Header comment** at the top listing the real project files/patterns referenced
    and the frame selector to use for the spec (e.g. `<!-- frame: .phone:nth-of-type(5) .win -->`).
 5. **State frames.** One frame per distinct state that must be verified (empty
-   list, populated list, modal open, leader vs member…). Each gets its own spec.
+   list, populated list, modal open, leader vs member…). List the frames that go
+   through the diff gate (their selectors) in the header comment; each of those gets
+   its own spec. Pick them so every component and state the change
+   touches is covered once, not every combination.
+6. **Size and content frames (responsive), review frames.** Frames for the smallest and largest
+   target size (web: phone, tablet, desktop widths; desktop apps: a small laptop
+   screen height and a large display; resizable windows: minimum and wide), for
+   empty / one / many content, for the longest realistic text, and for light and
+   dark when the platform has both. A feature that adds to an existing screen
+   shows that screen's worst case (many items, longest text) with the addition in it.
+   They need not be full combinations: one frame can carry several extremes (the
+   smallest size with many items and the longest text). They are for the product
+   review and the owner; add one to the diff gate only where layout differs by size.
+7. **Addition budget.** When the change adds to an existing screen, the mockup page
+   notes what was removed, merged or moved to make room, or why nothing had to go,
+   with the screen's element count before and after.
 
 ## Step 3: Location, preview, approval
 
 - **Location:** `docs/mockups/` only — never `/tmp`, project root, or scratchpad.
-- **Preview:** open the file in the user's browser (`open docs/mockups/x.html`) or
-  screenshot it with headless Chrome and show the PNG. Do NOT publish to Artifact
-  unless the user asks for it in that instance.
+- **Product review before the owner sees it:** render a PNG of every frame
+  (headless Chrome). When jobs-review is installed, the MAIN session runs its mockup
+  checkpoint on those PNGs, every round (a subagent that built the mockup returns the
+  PNGs and stops). Keep each round's PNGs in `docs/mockups/rounds/<n>/`.
+- **Preview:** then open the file in the user's browser (`open docs/mockups/x.html`)
+  or show the PNGs, together with the review. Do NOT publish to Artifact unless the
+  user asks for it in that instance.
 - **Iterate** until the user explicitly approves. Record the approval and the frame
   selectors in the task file.
 
@@ -88,6 +111,10 @@ with "match the mockup visually" / "make it look like the mockup".
 1. Write a project adapter (`adapter.cjs` exporting `open() → { page, close }`) that
    returns a Playwright page already showing the UI in the correct mode and
    viewport. Projects keep adapters next to their test harness (e.g. `e2e/mockup-adapter.cjs`).
+   Native apps have no DOM: compare the mockup frames with real-window screenshots
+   and Accessibility frames (ui-verification skill), through the project's
+   own fidelity script, with the same rules (every divergence fixed or approved,
+   side-by-side image shown).
 2. Run the gate:
    ```
    NODE_PATH="$(npm root -g)" node <skill-dir>/scripts/mockup-diff.cjs \
@@ -108,8 +135,9 @@ with "match the mockup visually" / "make it look like the mockup".
 
 ## Cleanup
 
-After implementation is complete and the gate is clean, remove the mockup HTML
-but keep `spec/` + `map.json` if the project wants regression protection
+After implementation is complete, the gate is clean and the jobs-review ship
+checkpoint (when installed) has passed or been overridden, remove the mockup HTML
+and `rounds/`, but keep `spec/` + `map.json` if the project wants regression protection
 (re-running Step 5 later catches drift); otherwise remove `docs/mockups/` entirely.
 
 ---

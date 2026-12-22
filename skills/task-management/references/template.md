@@ -23,6 +23,8 @@
 - [ ] Flow executed for real when the task touches services/transactions/state — runtime proof (`fableexp-runtime-flow-verification`) or e2e or driving the app; unit tests with mocked boundaries do NOT satisfy this line
 - [ ] Manual testing completed — verified functionality works correctly end-to-end
 - [ ] No console errors
+- [ ] UI changes: interaction inventory covered, layout checked in the real app at every target size, light and dark (`ui-verification`)
+- [ ] User-facing feature: `jobs-review` ship verdict or owner override recorded
 
 ## Handoff
 <!-- Overwrite (not append) before the session ends or the context is compacted. The SessionStart hook shows this section to the next session. -->

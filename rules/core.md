@@ -20,6 +20,9 @@
      lines, location known, no exploration or test run).
   5. Features touching money, items, permissions, sessions or multi-user state need an
      abuse-case section in the plan.
+  6. User-facing apps pass the jobs-review checkpoints: a new app before its plan, a
+     user-facing addition before its plan, a mockup before the user sees it, the real app
+     before done. UI changes (web and native) are verified per ui-verification.
 
 ## Deciding vs asking
 

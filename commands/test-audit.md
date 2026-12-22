@@ -10,6 +10,9 @@ Audit this project's test coverage for the target and close the gaps:
    all, bootstrap it minimally (runner + e2e framework matching the stack + a
    safe test database or emulator config - never production), prove each with
    one trivial passing spec, then continue.
+   UI: the coverage list is the interaction inventory of the ui-verification
+   skill (every control: logic + wiring test; layout at every target size); on
+   native apps the e2e layer is real-app driving through Accessibility.
 1. List every behavior that was added or changed (from the diff), marking which
    are part of a user-facing multi-step FLOW and which touch transactional
    logic (money, orders, state machines).

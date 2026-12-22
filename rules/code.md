@@ -50,8 +50,13 @@
   affected suite. Use a terse reporter and write full logs to a file; prefer an agent that
   runs the tests and returns only the failure list, so raw logs never enter the main context.
 - Frontend or UI changes: run e2e verification proactively, without being asked. Run the
-  affected specs of the project's e2e suite; if there is none, drive the real app in a browser
-  and confirm the affected flows end to end.
+  affected specs of the project's e2e suite; if there is none, drive the real app (a browser
+  for web, Accessibility automation for native apps) and confirm the affected flows end to end.
+- UI work, web or native, follows the ui-verification skill: every control has a test
+  running its real handler that checks the instant and the final state, and layout is
+  checked in the real app after each state change at every target size (web: no overflow,
+  nothing covered or off screen; native: real window frames on screen, anchored, sized to
+  content, shrinking back), in light and dark. A green unit suite alone is not UI evidence.
 - Pre-test smoke check (mandatory before any e2e or in-app test): verify that every critical
   element the flow interacts with (inputs, buttons, containers) exists, e.g. with
   `locator.count()`. If any is missing, stop, report the missing selectors, and do not retry:
@@ -68,16 +73,23 @@
   BEFORE touching real code. Iterate until the user explicitly approves; implementation
   starts only after approval and follows the approved mockup. The mockup is part of planning:
   start it without waiting for plan approval. Copy or typo fixes with zero visual impact need
-  no mockup.
+  no mockup. Its frames cover the smallest and largest target size, empty/one/many content,
+  the longest text, and light and dark.
+- Product review (jobs-review skill, dispatched by the main session): a fresh reviewer runs
+  for a new app before its plan, any user-facing addition before its plan, every mockup
+  before the user sees it, and the real app before a user-facing feature is reported done
+  (bug fixes, copy fixes and changes with no user-facing effect exempt). Relay it unsoftened; the user decides.
 - Before delegating CSS work, compare the mockup's structure with the actual DOM.
 - After approval, extract a measurable spec from the mockup and map it to live selectors read
-  from the real DOM (the mockup-design skill's `spec.json` + `map.json`, when installed).
-  Give implementer agents the spec and map with "mockup-diff exits clean" as the acceptance
+  from the real DOM (the mockup-design skill's `spec.json` + `map.json`, when installed;
+  native apps: real window screenshots and frames per ui-verification). Web: give
+  implementer agents the spec and map with "mockup-diff exits clean" as the acceptance
   criterion, never "match the mockup visually".
 - A mockup-backed UI task is done ONLY when a fresh agent has run the mockup-vs-live diff in
   the real app (correct UI mode and viewport) with every divergence fixed or explicitly
   approved by the user (recorded in `map.json`), and the user was shown the side-by-side
-  image (mockup | live) plus the diff table. Never widen tolerances to pass. Checking only the last complaint,
+  image (mockup | live) plus the diff table (native: mockup vs real-window images, divergences
+  recorded in the task file). Never widen tolerances to pass. Checking only the last complaint,
   eyeballing a screenshot, or asking the user to "refresh and check" is not verification.
 
 ## Abuse catalogue (money, items, permissions, sessions, rooms/queues, multi-user)

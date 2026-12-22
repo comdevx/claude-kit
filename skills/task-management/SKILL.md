@@ -42,6 +42,8 @@ description: >-
 3. Prove the behavior, not just the suite — this step is NOT optional and NOT satisfied by green unit tests alone:
    - Run every test suite the repo has (including layers CI doesn't run, e.g. e2e) — do NOT mark complete if any fails
    - If the task touched flow/transactional/service-layer logic (money movement, state machines, multi-step DB writes, lifecycle hooks), execute the real flow end-to-end yourself: use the `fableexp-runtime-flow-verification` skill (real services against the real dev DB) or drive the app/e2e. A unit suite that mocks the boundary proves arithmetic, not behavior — checking a box on top of it is fiction.
+   - UI changes (web or native): meet the `ui-verification` skill's "Done means" (inventory rows covered, layout checked in the real app at every target size, light and dark)
+   - User-facing feature: record the `jobs-review` ship verdict, or the owner's override and its reason, when that skill is installed
    - Record what was executed and the result (counts, exit codes) in the task detail file
 4. Verify all acceptance criteria met — each criterion must name the evidence (test or execution) that proves it
 5. Report remaining items: "Remaining Items: None" or list each with reason

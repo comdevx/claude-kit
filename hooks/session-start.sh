@@ -20,8 +20,8 @@ has_manifest() { # dir
            build.gradle build.gradle.kts setup.py requirements.txt deno.json; do
     [ -f "$d/$f" ] && return 0
   done
-  for f in "$d"/*.csproj "$d"/*.sln "$d"/build.gradle*; do
-    [ -f "$f" ] && return 0
+  for f in "$d"/*.csproj "$d"/*.sln "$d"/build.gradle* "$d"/*.xcodeproj "$d"/*.xcworkspace; do
+    [ -e "$f" ] && return 0
   done
   for f in "$d"/*; do
     n=$((n + 1)); [ "$n" -gt 400 ] && break

@@ -35,6 +35,11 @@ for mode in $MODES; do
   assert_empty "[$mode] code: non-git folder with package.json -> nothing" "$OUT"
   PAYLOAD=$(pl c8 "$T/work/gitplain" startup); run_hook $mode "$SS" code
   assert_empty "[$mode] code: git repo with only README -> nothing" "$OUT"
+  mkdir -p "$T/work/gitxcode/.git" "$T/work/gitxcode/App.xcodeproj" "$T/work/gitxcw/.git" "$T/work/gitxcw/App.xcworkspace"
+  PAYLOAD=$(pl c9 "$T/work/gitxcode" startup); run_hook $mode "$SS" code
+  assert_has "[$mode] code: git + root *.xcodeproj dir" "$OUT" CODE-RULES
+  PAYLOAD=$(pl c10 "$T/work/gitxcw" startup); run_hook $mode "$SS" code
+  assert_has "[$mode] code: git + root *.xcworkspace dir" "$OUT" CODE-RULES
   [ ! -f "$STATE/sessions/c6.code" ] && pass "[$mode] non-code folder not marked" || fail "[$mode] non-code folder not marked" "marked"
 
   # compact / resume

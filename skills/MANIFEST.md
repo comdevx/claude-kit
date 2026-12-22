@@ -26,6 +26,8 @@ when they are useful to anyone on any OS; personal or project-specific ones stay
 | youtube-transcribe | own-generic | authored in this kit | MIT (kit licence) | yes (needs yt-dlp, ffmpeg, whisper installed by the user) |
 | mockup-design | own-generic | authored in this kit | MIT (kit licence) | yes (machine paths and a private-project reference removed; needs Node and Playwright) |
 | task-management | own-generic | authored in this kit | MIT (kit licence) | yes (hook path points at the kit's task-status hook) |
+| jobs-review | own-generic | authored in this kit | MIT (kit licence) | yes (fresh product-review agent at four checkpoints; persona in references/persona.md) |
+| ui-verification | own-generic | authored in this kit | MIT (kit licence) | yes (web: scripts/ui-check.cjs run with Playwright 1.65 + Chrome against its fixture: overflow, covered, not clickable and dead buttons reported, clean page exit 0; macOS: window frames, screens, screenshot and scripts/press.applescript run on macOS 26 against Calculator; not run: the status-item click and the -AppleInterfaceStyle Dark launch argument; Windows and Linux native: contract only; needs Node and Playwright for the web script) |
 | dream | personal | authored by the kit author | n/a | no: operates on the author's private memory layout |
 | apple-container | personal | authored by the kit author | n/a | no: author's macOS container policy and build queue |
 | podman | personal | authored for the author's own servers | n/a | no: personal infrastructure reference |
