@@ -89,10 +89,10 @@
 
 ## Fable method skills
 
-The baseline discipline is already in effect each session (injected, or native on Fable-class
-models): do NOT invoke `/fable-method` routinely, only on demand: for the full procedure on a hard
-task, or for its subcommands (`plan`: stop after the plan; `audit`: grade finished work; `report`:
-rewrite an answer outcome-first).
+The baseline discipline is already in effect: invoke `/fable-method` only on demand, for the full
+procedure on a hard task or a subcommand (`plan`: stop after the plan; `audit`: grade finished work;
+`report`: rewrite an answer outcome-first). When a skill tells the main thread or "you" to edit, run
+or verify, Coordination still decides who does it.
 
 ## Plans and tasks
 

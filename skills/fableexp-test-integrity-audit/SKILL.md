@@ -1,6 +1,6 @@
 ---
 name: fableexp-test-integrity-audit
-description: Audits whether tests actually test anything, what is untested, and whether a "tests pass / tests exist" claim is true: proves it by mutation (break the source, confirm tests fail, revert), reconciles claimed coverage (task checkboxes, PR text, agent reports) with tests that exist, and requires a self-run green suite before any verdict; escalates DB-backed code to fableexp-runtime-flow-verification. Modes: scoped (REQUIRED gate before closing any task that touched code or tests), full (whole repo), claims (one "it's tested" assertion). Detects tautology tests, over-mocking, suite illusions, untested modules, checkbox fiction, fabricated agent test reports. Use whenever a test claim is about to justify shipping or closing work. Triggers on: test audit, audit tests, are the tests real, fake tests, weak tests, coverage gap, untested code, mutation testing, did the agent really run the tests, close task, task done
+description: Audits whether tests actually test anything, what is untested, and whether a "tests pass / tests exist" claim is true: proves it by mutation (break the source, confirm tests fail, revert), reconciles claimed coverage (task checkboxes, PR text, agent reports) with tests that exist, and requires a green run by the auditing agent before any verdict; escalates DB-backed code to fableexp-runtime-flow-verification. Modes: scoped (REQUIRED gate before closing any task that touched code or tests), full (whole repo), claims (one "it's tested" assertion). Detects tautology tests, over-mocking, suite illusions, untested modules, checkbox fiction, fabricated agent test reports. Use whenever a test claim is about to justify shipping or closing work. Triggers on: test audit, audit tests, are the tests real, fake tests, weak tests, coverage gap, untested code, mutation testing, did the agent really run the tests, close task, task done
 ---
 
 # Test Integrity Audit
@@ -11,7 +11,13 @@ agent's "all tests pass" is a claim. A test proves something only if it
 This skill audits every direction at once: **is anything untested** (coverage
 gaps), **do the existing tests test anything** (fake-test detection + mutation
 proof), **do the claims match reality** (checkbox/report reconciliation) —
-then requires a self-run green suite before any verdict.
+then requires a green suite, run by the auditing agent, before any verdict.
+
+**Who audits:** one agent does the audit and answers for its verdict: "you" and
+"self-run" below mean that agent. When the kit's Core Rules coordinate the work it
+is a fresh `verifier`, dispatched by the main session, which then relies on the
+report and does not run the suites again. An agent that wrote the code or the
+tests never audits them.
 
 Field-proven failure this skill exists for: a task closed with
 "[x] Unit tests for each guard" checked, 40 green tests, CI green — and
@@ -59,8 +65,8 @@ Never assume conventions; discover them. Full recipes: `references/project-disco
    only as wide as what actually runs — record the exact width.
 4. Detect coverage tooling. If present, note the command as optional evidence;
    if absent (common), coverage is mapped by reading — that is the default.
-5. Build the source→test map (fan out parallel read-only reader agents, one
-   per package or directory cluster).
+5. Build the source→test map (one package or directory cluster at a time, or
+   with parallel read-only readers, see Delegation).
 6. Calibrate the quality bar: read the project's 2–3 strongest test files and
    write a 5-line "local quality bar" note. Hold every other test to the
    project's own best work, not an abstract ideal — but note when the local
@@ -123,8 +129,7 @@ fictional checkbox marks exactly where to aim mutation and coverage checks.
 ## Full mode
 
 1. Phase 0 + Phase 1 (over recent task docs, if the repo keeps them).
-2. Inventory all source modules per package via fan-out readers; build the
-   coverage matrix: module → mapped tests → how reached (unit / integration /
+2. Inventory all source modules per package; build the coverage matrix: module → mapped tests → how reached (unit / integration /
    E2E-only / none).
 3. Flag untested modules and packages with no test script.
 4. Taxonomy sweep: grep-assisted triage first (patterns in the taxonomy
@@ -158,7 +163,7 @@ file at a time:
 Never run mutation agents in parallel — they would corrupt each other's
 baselines and the final cleanliness proof. Delegating mutation to ONE serial
 executor agent is fine; the executor pastes verbatim summaries + exit codes
-per run and the final cleanliness proof, and the coordinator re-verifies
+per run and the final cleanliness proof, and the auditing agent re-verifies
 cleanliness itself.
 
 ## Green-suite gate
@@ -167,11 +172,17 @@ This gate exists because subagent verification claims have been false in
 practice: an agent once reported "e2e green" for tests that had never passed,
 and a `| tail` pipe hid the failure header and swallowed the exit code.
 
-- The coordinating session itself runs **every** suite discovered in Phase 0
-  — including layers absent from CI (a Playwright suite that CI never runs is
-  still part of "the tests pass"), end to end — never delegated, never
-  trusted from a report. Long suites go in a background shell with output to
-  a file; read the file's final summary + captured exit code afterward.
+- The auditing agent runs the suites itself, end to end, and never takes the
+  result from another agent's report. Which suites:
+  - **scoped**: the suites that collect the mapped tests and the affected e2e
+    specs, including layers absent from CI. The full suite only when the change
+    is cross-cutting, or when no full-suite log exists or it does not fit the
+    change (the same cases as in the `verifier` agent's instructions);
+  - **full**: every suite discovered in Phase 0 — a Playwright suite that CI never
+    runs is still part of "the tests pass";
+  - **claims**: what the claim says was run.
+- Long suites go to a log file, in the foreground with a timeout, or waited for;
+  read the file's final summary + captured exit code afterward.
 - Capture full output and the real exit code. Never pipe a gating command
   through `| tail`, `| grep`, or anything that can truncate the summary or
   swallow the exit status.
@@ -231,11 +242,14 @@ Detection heuristics and examples: `references/weak-test-taxonomy.md`.
 
 ## Delegation
 
-The main session coordinates only. Fan out parallel **read-only** reader
-agents for mapping, claim reconciliation, and taxonomy classification.
-Mutation runs use exactly one serial executor. Runtime proof (layer 4) is one
-agent following the fableexp-runtime-flow-verification protocol. The green-suite gate
-is run by the coordinating session itself — that is the point of it. Every
+The main session coordinates only: it dispatches the auditing agent and relays
+its verdict. A subagent usually cannot start agents, so the auditing agent does
+every phase itself. For a large full audit the main session may first dispatch
+parallel **read-only** readers for mapping, claim reconciliation and taxonomy
+classification, and hand their notes to the auditing agent, which confirms what
+it cites. Mutation runs use exactly one serial executor. Runtime proof (layer 4)
+follows the fableexp-runtime-flow-verification protocol. The green-suite gate is
+never handed on by the auditing agent — that is the point of it. Every
 delegation whose report will cite a test run must carry the delegation
 contract from the forensics section (exact command, cwd, verbatim summary,
 exit code, duration).
@@ -244,7 +258,7 @@ exit code, duration).
 
 1. The audit MUST end with `git status --porcelain` + `git diff` on every
    mutated path matching the preflight snapshot — verified by the
-   coordinator itself, not taken from an executor's report. If not clean,
+   auditing agent itself, not taken from an executor's report. If not clean,
    restoring is the only permitted action — no report, no verdict, until clean.
 2. A file dirty at preflight is restored ONLY by scratchpad copy-back — never
    `git checkout --` (that would destroy the user's uncommitted work).
@@ -279,6 +293,6 @@ CONFIRMED / FICTION with evidence) · coverage map / criteria matrix ·
 mutation scoreboard (file:line, operator, verbatim summary, KILLED/SURVIVED)
 · runtime-proof results if layer 4 ran · taxonomy findings with evidence ·
 quality-bar deltas vs the local exemplars · self-run results (pasted summary
-counts + exit codes) · cleanliness proof (final git output, coordinator-run)
+counts + exit codes) · cleanliness proof (final git output, run by the auditing agent)
 · ranked recommendations (always including "convert runtime proofs into
 permanent integration tests" when layer 4 substituted for missing tests).

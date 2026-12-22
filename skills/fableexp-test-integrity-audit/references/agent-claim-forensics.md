@@ -69,5 +69,5 @@ in the tree is worse than the fabrication it catches.
   a tripped canary. Discard the entire report; re-derive everything it
   claimed from scratch; note the fabrication in the final audit report.
 
-Regardless of classification, the coordinator's own green-suite self-run is
+Regardless of classification, the auditing agent's own green-suite run is
 still mandatory — forensics calibrate trust; they never replace execution.

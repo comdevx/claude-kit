@@ -30,7 +30,7 @@ serial protocol plus operator guidance.
 
 Never parallelize mutants — concurrent mutations corrupt each other's
 baselines and make the final cleanliness proof meaningless. One serial
-executor (self or a single delegated agent); the coordinator re-runs the
+executor (self or a single delegated agent); the auditing agent re-runs the
 final `git status --porcelain` + `git diff` itself regardless.
 
 ## Choosing operators — semantic, not syntactic

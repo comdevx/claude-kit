@@ -4,7 +4,9 @@ description: Audit test coverage for completed work and close the gaps (unit/int
 
 Target: $ARGUMENTS (if empty, audit the change just completed in this session / the current branch diff)
 
-Audit this project's test coverage for the target and close the gaps:
+Audit this project's test coverage for the target and close the gaps. Core Rules
+(Coordination, Review and verification) decide who does each step: subagents read, write
+and run, the verifier checks the result.
 0. Detect the project's test conventions first: runner, e2e framework, layout,
    helpers, test database/emulator. If the project has NO test infrastructure at
    all, bootstrap it minimally (runner + e2e framework matching the stack + a
@@ -25,7 +27,8 @@ Audit this project's test coverage for the target and close the gaps:
    fixed (verify it fails with the fix reverted), and for every changed flow an
    e2e spec walking the whole flow to its final observable outcome.
 4. Run the tests for the touched area plus affected e2e specs (not the whole
-   e2e suite) and paste the output.
+   e2e suite), with full output in a log file, and show the commands and their
+   pass/fail counts.
 5. Do not modify production code except where a test reveals a real defect -
    report the finding before fixing. Do not refactor code just to make it
    testable without reporting first.

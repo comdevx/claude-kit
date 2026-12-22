@@ -141,15 +141,16 @@ module.exports = {
 module.exports = {
   async open() {
     const { chromium } = require('playwright');
-    const browser = await chromium.launch({ channel: 'chrome', headless: true });
+    const browser = await chromium.launch({ channel: 'chrome', headless: true, args: ['--mute-audio'] });
     const context = await browser.newContext({
       viewport: { width: 812, height: 375 },
       deviceScaleFactor: 2,
     });
+    await context.grantPermissions(['local-network-access']);
     const page = await context.newPage();
     await page.goto('file:///path/to/live.html', { waitUntil: 'load' });
     await page.evaluate(() => document.fonts.ready);
-    return { page, close: async () => browser.close() };
+    return { page, close: async () => { await context.close(); await browser.close(); } };
   }
 };
 ```

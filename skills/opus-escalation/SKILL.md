@@ -31,6 +31,7 @@ When you hit the ceiling of your own reasoning, or your diagnosis keeps turning 
 Agent({
   description: "Opus root cause analysis",
   model: "opus",
+  effort: "xhigh",
   prompt: [escalation prompt — see template below],
   run_in_background: false
 })
@@ -38,7 +39,7 @@ Agent({
 
 `model: "opus"` resolves to the Opus model configured for your install (the `ANTHROPIC_DEFAULT_OPUS_MODEL` env var overrides it).
 
-**Cache note:** the Opus subagent always starts with a cold cache and shares nothing with the current session, so the prompt must be fully self-contained.
+**Cache note:** the Opus subagent always starts with a cold cache and shares nothing with the current session, so the prompt must name everything it needs. It can read the repository: give paths and line ranges, not pasted files.
 
 ## Escalation Prompt Template
 
@@ -55,7 +56,7 @@ You are an expert debugger/analyst. Your job is root cause analysis only — do 
 {Steps to reproduce, or test command that fails}
 
 ## Relevant Code
-{Key file paths AND actual code snippets — include snippets because you cannot read files}
+{Key file paths with line ranges; read them yourself. Paste only what is not in a file, e.g. a truncated log}
 
 ## What Was Tried
 {For each attempt:
@@ -75,10 +76,10 @@ You are an expert debugger/analyst. Your job is root cause analysis only — do 
 
 ## After Escalation
 
-- **Opus identifies root cause** → implement the fix with the current model, then verify it by running the real thing (see the kit's discipline rules)
+- **Opus identifies root cause** → a fixing agent implements it, then a fresh verifier checks it by running the real thing (Core Rules, Coordination and Review and verification)
 - **Opus identifies architectural problem** → present to human partner
 - **Opus confidence LOW** → gather the additional evidence Opus specified → re-escalate or present to the user
 
 ## Integration
 
-Use after your normal systematic-debugging steps have failed; it does not replace them. After the fix, verify by observation (run the real code path), not by assumption.
+Use after your normal systematic-debugging steps have failed; it does not replace them. The fix is verified by observation (the real code path is run), not by assumption.

@@ -102,4 +102,36 @@ done
 res "rules/*.md within RULE_CAP" "${p#
 }"
 
+# d. skills and commands do not contradict the rules (Coordination, Review and verification, Context budget,
+# Browser automation). The fable-* skills are unmodified third-party copies: core.md says how to read them.
+p=""
+own=$(ls "$ROOT"/commands/*.md; find "$ROOT/skills" -name '*.md' ! -path '*/fable-*' ! -name MANIFEST.md)
+while IFS= read -r f; do
+  n=${f#"$ROOT"/}
+  # who runs what: the verifier or the auditing agent, never the coordinating session or the author of the code
+  h=$(tr '\n' ' ' < "$f" | tr -s ' ' | grep -oiE '(coordinating session|coordinator)[^.]{0,60}(runs|self-run|re-runs|re-verifies)|(run|runs) (every|all) (the )?test suites?[^.]{0,40}|end-to-end yourself|implement the fix with the current model|paste the output')
+  [ -z "$h" ] || p="$p
+$n: $h"
+  # every agent call sets model and effort
+  h=$(awk '/subagent_type: *.?general-purpose/ || /^Agent\(\{/ { s = $0; for (i = 0; i < 6 && (getline l) > 0; i++) s = s " " l; if (s !~ /model: *.?[a-z]/ || s !~ /effort: *.?[a-z]/) print "agent call without model or effort: " substr(s, 1, 80) }' "$f")
+  [ -z "$h" ] || p="$p
+$n: $h"
+  h=$(grep -n 'cannot read files' "$f")
+  [ -z "$h" ] || p="$p
+$n: $h"
+done <<EOF
+$own
+EOF
+while IFS= read -r f; do
+  h=$(grep -nE 'chromium\.launch(PersistentContext)?\(' "$f" | grep -v -- '--mute-audio')
+  [ -z "$h" ] || p="$p
+${f#"$ROOT"/}: browser launched without --mute-audio: $h"
+done <<EOF
+$(grep -rlE 'chromium\.launch' "$ROOT/skills" "$ROOT/commands" "$ROOT/agents")
+EOF
+grep -q 'Coordination still decides who does it' "$ROOT/rules/core.md" || p="$p
+rules/core.md: does not say who acts when a skill addresses the main thread"
+res "skills and commands agree with the rules on who runs, verifies and launches" "${p#
+}"
+
 exit "$fail"

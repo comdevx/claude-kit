@@ -14,7 +14,7 @@ When `WebSearch` returns 0/irrelevant results, errors, or times out — or `WebF
 
 ## Procedure
 
-Spawn a sub-agent using the `Agent` tool (`subagent_type: "general-purpose"`) with these instructions:
+Spawn a sub-agent using the `Agent` tool (`subagent_type: "general-purpose"`, `model: "haiku"`, `effort: "low"`) with these instructions:
 
 ```
 You have access to Playwright MCP tools. Search for: <original query>

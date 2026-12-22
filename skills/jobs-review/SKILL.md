@@ -62,7 +62,7 @@ of an existing project that has no such file).
 1. Collect the checkpoint's inputs. Anything visual goes in as images (rendered
    mockup PNGs, real-app screenshots); a text description of a screen is not
    reviewable.
-2. Dispatch ONE fresh agent: `subagent_type: general-purpose`, `model: opus`. Its
+2. Dispatch ONE fresh agent: `subagent_type: general-purpose`, `model: opus`, `effort: xhigh`. Its
    prompt is the full text of `references/persona.md`, then the checkpoint name, then
    the inputs. Leave out your own opinion of the work, your plan's rationale and
    which option you prefer; give the owner's request in their own words.
