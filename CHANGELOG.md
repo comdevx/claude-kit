@@ -46,21 +46,8 @@
 ### Removed
 
 - The `/review-team` command. Use `/code-review`, or the new review agents.
-- Cursor support. The kit no longer ships Cursor hooks (`cursor/`) and never writes to `~/.cursor`. It
-  reads one file there, and only when a 0.1.x install recorded it: the hooks file it once merged into,
-  to tell you about entries that are left. The installer options
-  `--no-cursor` and `--cursor-dir` and the variables `CLAUDE_KIT_NO_CURSOR` and
-  `CLAUDE_KIT_CURSOR_DIR` are gone from the documentation. The two options are still accepted and
-  ignored, because `claude-kit update` from an older kit passes them to the new installer.
-- The `recheck` skill is unchanged: it can still ask the Cursor CLI, as an external reviewer, for a
-  second opinion.
-
-### Upgrading from 0.1.x with Cursor hooks installed
-
-- Update or uninstall no longer changes `~/.cursor/hooks.json` (or the file it links to). While it still
-  has kit entries, update, uninstall and `doctor` name the file and say what to remove: the entries whose
-  command contains `/.claude-kit/cursor/hooks/`. Your own Cursor hooks stay as they are. Kit backups of that file are in a `.claude-kit-backups/` directory next to
-  it and can be deleted.
-- An install manifest written by 0.1.x may still list that file as a Cursor original. Uninstall
-  reports it as `kind "cursor"` and leaves the file untouched; the next install or update drops the
-  old Cursor settings from the manifest.
+- Cursor support: the Cursor hooks (`cursor/`) and the Cursor CLI option of the `recheck` skill. The
+  kit no longer touches `~/.cursor`, and `claude-kit update` from 0.1.x still works. If a 0.1.x
+  install added hooks there, their scripts are gone: delete by hand, in `~/.cursor/hooks.json`, the
+  entries whose `command` contains `/.claude-kit/cursor/hooks/` (with your own kit home:
+  `<kit home>/cursor/hooks/`), and keep your own entries.

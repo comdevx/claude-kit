@@ -178,7 +178,7 @@ path to use.
 | `claude-kit status` | Show installed version, kit home, profiles and mode. |
 | `claude-kit profiles` | Detect profiles again and (re)configure them (menu, or the installer options). `--list` only prints them. |
 | `claude-kit update` | Download the latest `install.sh` and `SHA256SUMS`, verify the checksum, and re-run it with your recorded profiles and mode. A mismatch is refused. |
-| `claude-kit doctor` | Check `jq` and `bash`, that every kit hook path resolves, that shared links are still links, that rule files are within the size cap, that each `CLAUDE.md` has its block, that `settings.json` is valid JSON, and that no Cursor hooks file still runs the hooks of a 0.1.x kit. Prints a fix for every problem. |
+| `claude-kit doctor` | Check `jq` and `bash`, that every kit hook path resolves, that shared links are still links, that rule files are within the size cap, that each `CLAUDE.md` has its block, and that `settings.json` is valid JSON. Prints a fix for every problem. |
 | `claude-kit uninstall` | Remove the managed `CLAUDE.md` blocks, the kit hook entries, and the links and copies the kit created (from its manifest only), then the kit home. Offers to restore each `.backup` the kit made (`--yes` restores them all); backups the kit did not make are never touched. A fresh install followed by an uninstall leaves your profile byte-identical. |
 
 ## Automatic code vs non-code detection
