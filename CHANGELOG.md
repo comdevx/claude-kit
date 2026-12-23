@@ -48,6 +48,7 @@
 - The `/review-team` command. Use `/code-review`, or the new review agents.
 - Cursor support: the Cursor hooks (`cursor/`) and the Cursor CLI option of the `recheck` skill. The
   kit no longer touches `~/.cursor`, and `claude-kit update` from 0.1.x still works. If a 0.1.x
-  install added hooks there, their scripts are gone: delete by hand, in `~/.cursor/hooks.json`, the
+  install added hooks there, their scripts are gone: delete by hand, in `~/.cursor/hooks.json`
+  (or the `hooks.json` in the directory you gave to `--cursor-dir`), the
   entries whose `command` contains `/.claude-kit/cursor/hooks/` (with your own kit home:
   `<kit home>/cursor/hooks/`), and keep your own entries.

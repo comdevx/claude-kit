@@ -2,7 +2,7 @@
 name: recheck
 description: >-
   Re-analyze with an external AI CLI (Codex, Copilot) using GPT frontier
-  model. ONLY trigger when the user explicitly mentions "codex", "copilot",
+  model. ONLY trigger when the user explicitly mentions "codex" or "copilot",
   or invokes /recheck. Do NOT trigger on generic phrases like
   "second opinion", "cross-check" unless a CLI name is also mentioned.
   Triggers on: /recheck, codex recheck, copilot recheck,
