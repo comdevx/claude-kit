@@ -1702,31 +1702,6 @@ install_kit_home() {
   [ ! -e "$old" ] || remove_kit_home "$old"
 }
 
-# cursor_left: "path<TAB>count" of each Cursor hooks file that a 0.1.x install merged hooks into and that
-# still runs them. Cursor support was removed and those scripts are gone, so every such entry fails. The
-# file is only read: it is the user's, and the entries are theirs to remove.
-cursor_left() {
-  local m f n k mark
-  known_manifests | while IFS= read -r m; do
-    jq -r '(.originals // [])[] | objects | select(.kind == "cursor") | .path | strings | select(contains("\n") | not)' "$m" 2>/dev/null
-  done | LC_ALL=C sort -u | while IFS= read -r f; do
-    [ -f "$f" ] && [ -r "$f" ] || continue
-    n=0
-    for mark in "/.claude-kit/cursor/hooks/" "$KH/cursor/hooks/" "$(jq_win_form "$KH")/cursor/hooks/"; do
-      k=$(grep -oF -- "$mark" "$f" 2>/dev/null | wc -l | tr -d ' '); [ "$k" -gt "$n" ] && n="$k"
-    done
-    [ "$n" -eq 0 ] || printf '%s\t%s\n' "$f" "$n"
-  done
-}
-jq_win_form() { if real_windows && command -v cygpath >/dev/null 2>&1; then cygpath -m "$1"; else printf '%s' "$1"; fi; }
-cursor_fix() { printf 'delete the entries whose command contains "%s/cursor/hooks/"; keep your own' "$(jq_win_form "$KH")"; }
-cursor_notice() {
-  local f n
-  cursor_left | while IFS="$TAB" read -r f n; do
-    say "NOTE: claude-kit no longer supports Cursor. $(disp "$f") still has $n hook command(s) of the old kit, and the scripts they run are gone, so they fail in Cursor. The kit does not edit that file: $(cursor_fix)."
-  done
-}
-
 link_cli() {
   local d dst t
   CLI_HINT="Run the CLI as: \"$(home_form "$KH")/bin/claude-kit\" (or add $(home_form "$KH")/bin to your PATH)"
@@ -1887,7 +1862,7 @@ EOF
   fi
   link_cli
   if [ "$DRY" = 1 ]; then
-    say ""; cursor_notice; say "Dry run: nothing was changed."; return 0
+    say ""; say "Dry run: nothing was changed."; return 0
   fi
   fold_state "$KH/state" || die "the install finished but the manifest could not be written; the journal $(disp "$JOURNAL") keeps the record"
   JOURNAL=""
@@ -1895,7 +1870,6 @@ EOF
   say "Done. claude-kit $KIT_VERSION is installed ($MODE mode, $n profile(s)). Start a new Claude Code session to load it."
   [ "$SKIPPED" -gt 0 ] && say "$SKIPPED item(s) were skipped because your own files use the same name (see SKIP lines above)."
   [ -n "$CLI_HINT" ] && say "$CLI_HINT"
-  cursor_notice
   return 0
 }
 
@@ -2161,7 +2135,6 @@ EOF
   # originals set aside by an earlier run that were not the ones to restore (see plan_aside)
   jq -r "(.backups // [])[] | $NOTNL | select(contains(\"/.claude-kit-backups/\") | not)" "$MANIFEST" > "$WORK/kept.txt"
   while IFS= read -r p; do on_disk "$p" && say "  kept $(disp "$p"): an earlier original of yours"; done < "$WORK/kept.txt"
-  cursor_notice
   if [ "$UNDONE" = 1 ]; then
     die "not everything could be undone (see the warnings above). The kit home $(disp "$KH") and its install record stay: fix the cause and run the uninstall again."
   fi
@@ -2263,10 +2236,6 @@ EOF
       copy) [ -e "$p" ] || prob "kit copy $(disp "$p") missing" "re-run the installer" ;;
     esac
   done < "$WORK/dc.tsv"
-  cursor_left > "$WORK/cursor.tsv"
-  while IFS="$TAB" read -r f n; do
-    prob "$(disp "$f") still runs $n hook command(s) of the Cursor support that was removed; their scripts are gone" "$(cursor_fix)"
-  done < "$WORK/cursor.tsv"
   if [ "$problems" -eq 0 ]; then say "doctor: all checks passed"; return 0; fi
   say "doctor: $problems problem(s) found"; return 1
 }

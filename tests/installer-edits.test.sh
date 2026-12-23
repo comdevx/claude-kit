@@ -2,7 +2,7 @@
 # What the user changed is not lost, and what an older kit left behind is said:
 #   - an edit made through a kit link (it lands in the kit home) is saved and reported before an update
 #     replaces the kit home or an uninstall removes it
-#   - Cursor hooks of a 0.1.x kit are named by update, doctor and uninstall; the file itself is the user's
+#   - a Cursor hooks file that a 0.1.x kit recorded stays byte-untouched (Cursor support was removed)
 #   - a kit home path that would run code inside the hook commands is refused
 . "$(dirname "${BASH_SOURCE[0]}")/helpers.sh"
 . "$(dirname "${BASH_SOURCE[0]}")/installer-lib.sh"
@@ -80,31 +80,23 @@ else
   echo "SKIP edits through links (copies on this platform)"
 fi
 
-# ---------------------------------------------------------------- Cursor hooks of a 0.1.x kit
+# ---------------------------------------------------------------- Cursor hooks of a 0.1.x kit: never touched
 new_home "cursor left"; P="$H/.claude"; mkdir -p "$P" "$H/.cursor"; printf '{}\n' > "$P/settings.json"
 hooks='{"version":1,"hooks":{"stop":[{"command":"bash \"'$KH'/cursor/hooks/stop-gate.sh\""},{"command":"bash my-own.sh"}],"afterFileEdit":[{"command":"bash \"'$KH'/cursor/hooks/record-edit.sh\""}]}}'
 printf '%s\n' "$hooks" > "$H/.cursor/hooks.json"; c1=$(cksum < "$H/.cursor/hooks.json")
 cursor_record() { "$REAL_JQ" --arg p "$H/.cursor/hooks.json" '.originals += [{path: $p, backup: null, kind: "cursor"}]' "$KH/state/install.json" > "$T/m.json" && cp "$T/m.json" "$KH/state/install.json"; }
 run_inst --all --yes
-assert_not_has "cursor: a file the kit never recorded is not mentioned" "$OUT" "Cursor"
 cursor_record
-run_inst --all --yes --dry-run
-assert_has "cursor: dry run names the file" "$OUT" "no longer supports Cursor. ~/.cursor/hooks.json"
-run_inst --all --yes
-assert_eq "cursor: update exit 0" 0 "$RC"
-assert_has "cursor: update names the file and how many commands" "$OUT" "~/.cursor/hooks.json still has 2 hook command(s)"
-assert_has "cursor: update says what to delete and what to keep" "$OUT" "contains \"$KH/cursor/hooks/\""
-assert_has "cursor: the user's own hooks stay" "$OUT" "keep your own"
-run_cli doctor
-[ "$RC" -ne 0 ] && pass "cursor: doctor reports a problem" || fail "cursor: doctor reports a problem" "$OUT"
-assert_has "cursor: doctor names the file" "$OUT" "~/.cursor/hooks.json"
-assert_eq "cursor: the file is untouched" "$c1" "$(cksum < "$H/.cursor/hooks.json")"
-printf '{"version":1,"hooks":{"stop":[{"command":"bash my-own.sh"}]}}\n' > "$H/.cursor/hooks.json"      # the user follows the advice
-run_cli doctor; assert_eq "cursor: doctor is content once the entries are gone" 0 "$RC"
-run_inst --all --yes; assert_not_has "cursor: and update is silent" "$OUT" "Cursor"
-printf '%s\n' "$hooks" > "$H/.cursor/hooks.json"
+for step in dry-run update; do
+  if [ "$step" = dry-run ]; then run_inst --all --yes --dry-run; else run_inst --all --yes; fi
+  assert_eq "cursor: $step over a recorded Cursor original: exit 0" 0 "$RC"
+  assert_eq "cursor: $step leaves the file untouched" "$c1" "$(cksum < "$H/.cursor/hooks.json")"
+done
+run_cli doctor; assert_eq "cursor: doctor does not look at the file" 0 "$RC"
+assert_eq "cursor: doctor leaves the file untouched" "$c1" "$(cksum < "$H/.cursor/hooks.json")"
 run_inst --uninstall --yes
-assert_has "cursor: uninstall names the file" "$OUT" "~/.cursor/hooks.json still has 2 hook command(s)"
+assert_eq "cursor: uninstall over a recorded Cursor original: exit 0" 0 "$RC"
+assert_has "cursor: the record survived the update, and uninstall skips it" "$OUT" 'kind "cursor"'
 assert_eq "cursor: uninstall leaves the file untouched" "$c1" "$(cksum < "$H/.cursor/hooks.json")"
 
 # ---------------------------------------------------------------- the kit home path lands inside "..." in the hook commands
