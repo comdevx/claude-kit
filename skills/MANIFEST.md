@@ -21,7 +21,7 @@ when they are useful to anyone on any OS; personal or project-specific ones stay
 | fableexp-test-integrity-audit | own-generic | authored in this kit | MIT (kit licence) | yes (rule reference repointed to the kit rules) |
 | command-safety-check | own-generic | authored in this kit | MIT (kit licence) | yes (non-English trigger words removed) |
 | opus-escalation | own-generic | authored in this kit | MIT (kit licence) | yes (rewritten in English, owner hook references removed) |
-| recheck | own-generic | authored in this kit | MIT (kit licence) | yes (needs the user's own Codex/Copilot/Cursor CLI) |
+| recheck | own-generic | authored in this kit | MIT (kit licence) | yes (needs the user's own Codex/Copilot CLI) |
 | playwright-search-fallback | own-generic | authored in this kit | MIT (kit licence) | yes |
 | youtube-transcribe | own-generic | authored in this kit | MIT (kit licence) | yes (needs yt-dlp, ffmpeg, whisper installed by the user) |
 | mockup-design | own-generic | authored in this kit | MIT (kit licence) | yes (machine paths and a private-project reference removed; needs Node and Playwright) |

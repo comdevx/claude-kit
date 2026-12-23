@@ -1,25 +1,24 @@
 ---
 name: recheck
 description: >-
-  Re-analyze with an external AI CLI (Codex, Copilot, Cursor) using GPT frontier
+  Re-analyze with an external AI CLI (Codex, Copilot) using GPT frontier
   model. ONLY trigger when the user explicitly mentions "codex", "copilot",
-  "cursor", or invokes /recheck. Do NOT trigger on generic phrases like
+  or invokes /recheck. Do NOT trigger on generic phrases like
   "second opinion", "cross-check" unless a CLI name is also mentioned.
-  Triggers on: /recheck, codex recheck, copilot recheck, cursor recheck,
-  send to codex, send to copilot, send to cursor, codex review, copilot review,
-  cursor review.
-allowed-tools: Bash(codex:*), Bash(gh:*), Bash(copilot:*), Bash(cursor:*), Bash(brew:*), Bash(npm:*)
+  Triggers on: /recheck, codex recheck, copilot recheck,
+  send to codex, send to copilot, codex review, copilot review.
+allowed-tools: Bash(codex:*), Bash(gh:*), Bash(copilot:*), Bash(brew:*), Bash(npm:*)
 ---
 
 # Recheck — Second Opinion via External AI CLI
 
-Send Claude's analysis to an external AI CLI (Codex / Copilot / Cursor) for a second opinion. Forces GPT frontier model with configurable reasoning effort.
+Send Claude's analysis to an external AI CLI (Codex / Copilot) for a second opinion. Forces GPT frontier model with configurable reasoning effort.
 
 ## Step 1: Parse Arguments
 
 Split `/recheck` arguments into 3 optional parts:
 
-- **CLI**: `codex` | `copilot` | `cursor` — if omitted, auto-detect
+- **CLI**: `codex` | `copilot` — if omitted, auto-detect
 - **Effort**: `high` | `xhigh` | `max` — if omitted, default `high`
 - **Scope**: `security` | `architecture` | `performance` | etc. — if omitted, all scopes
 
@@ -27,7 +26,7 @@ Examples:
 - `/recheck` → auto CLI, high, all scopes
 - `/recheck codex xhigh` → codex, xhigh, all scopes
 - `/recheck copilot security` → copilot, high, security only
-- `/recheck cursor architecture xhigh` → cursor, xhigh, architecture only
+- `/recheck codex architecture xhigh` → codex, xhigh, architecture only
 
 ## Step 2: Detect CLI + Find Frontier GPT Model
 
@@ -37,7 +36,6 @@ If user specified a CLI, use that. Otherwise auto-detect in priority order — s
 
 ```bash
 if command -v codex &>/dev/null; then echo "codex"
-elif command -v cursor &>/dev/null; then echo "cursor"
 elif command -v copilot &>/dev/null; then echo "copilot-direct"
 elif command -v gh &>/dev/null && gh copilot --version --no-auto-update &>/dev/null; then echo "copilot-gh"
 else echo "none"
@@ -56,7 +54,6 @@ When this document shows `<COPILOT>` in commands, substitute the detected form:
 If no CLI found, inform the user how to install:
 - Codex: `npm install -g @openai/codex` or `brew install codex`
 - Copilot: `npm install -g @github/copilot` (standalone) or install via `gh` CLI
-- Cursor: install Cursor IDE and add `cursor` to PATH
 
 Then stop.
 
@@ -76,13 +73,6 @@ Add `--no-auto-update` to prevent Copilot from silently updating before user con
 Test from highest model down. If error, fall back one version at a time:
 `gpt-5.6-sol` → `gpt-5.5` → `gpt-5.4` → if none found, inform user.
 
-**Cursor:**
-```bash
-cursor agent --list-models 2>&1 | grep '^gpt-' | grep -E '\-<EFFORT>$' | sort -Vr | head -1
-```
-Cursor model names already include the effort suffix (e.g. `gpt-5.6-sol-high`, `gpt-5.6-sol-xhigh`).
-Filter by the desired effort level directly — do NOT append effort suffix manually, or the model name will be invalid.
-
 If no GPT model found, inform the user and stop.
 
 ## Step 3: Check for Updates (ask only when update available)
@@ -95,9 +85,6 @@ codex --version 2>&1
 
 # Copilot
 <COPILOT> --version --no-auto-update 2>&1
-
-# Cursor
-cursor --version 2>&1
 ```
 
 ### 3b: Detect installation method and check for updates
@@ -128,7 +115,7 @@ Interpret results — check BOTH exit status and output:
 - `SOURCE:unknown` → cannot check, show version and ask user
 - Non-zero exit → unable to check, show version and ask user
 
-**Copilot / Cursor** — no dry-run check available. Show version and ask.
+**Copilot** — no dry-run check available. Show version and ask.
 
 ### 3c: Ask or skip
 
@@ -146,9 +133,6 @@ codex update 2>&1
 
 # Copilot
 <COPILOT> update 2>&1
-
-# Cursor
-cursor agent update 2>&1
 ```
 
 If user declines, continue with the current version.
@@ -217,17 +201,6 @@ cat /tmp/recheck/prompt.md | <COPILOT> \
 - `--no-custom-instructions` prevents repo `AGENTS.md` from altering the reviewer's behavior.
 - `--no-auto-update` prevents silent updates.
 
-**Cursor:** (effort already in model name — do NOT append suffix, prompt via stdin)
-```bash
-cat /tmp/recheck/prompt.md | cursor agent \
-  --model <FRONTIER_GPT_WITH_EFFORT> \
-  --mode plan --trust \
-  --output-format text > /tmp/recheck/response.md 2>&1
-```
-- Do NOT use `-p` — in Cursor, `-p/--print` is a boolean flag (print mode), not a prompt argument. Piped stdin is read automatically without `-p`.
-- `<FRONTIER_GPT_WITH_EFFORT>` is the full model name from Step 2b (e.g. `gpt-5.6-sol-high`).
-- Do NOT manually append effort — the model name already includes it.
-
 Run all exec commands with the Bash tool's `timeout` parameter set to 120000 (120 seconds). If it times out, inform the user and show Claude's analysis only.
 
 ## Step 7: Compare & Cleanup
@@ -246,7 +219,7 @@ rm -rf /tmp/recheck
 ## Auto-trigger Conditions
 
 **Trigger when:**
-- User mentions codex, copilot, or cursor in a review/analysis context
+- User mentions codex or copilot in a review/analysis context
 - User invokes /recheck
 
 **Do NOT trigger when:**
