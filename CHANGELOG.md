@@ -13,6 +13,8 @@
 - Core rules: the main session coordinates and sets model and effort per agent; a fresh verifier
   checks every behavior change; risky changes get a code review first; short briefs and reports;
   long-running processes are stopped before a task closes.
+- Code rules: agents that run database tests at the same time each get their own database container,
+  so they cannot use up one server's connections.
 - An update removes the links and unmodified copies of kit items that a release dropped.
 
 ### Changed

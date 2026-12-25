@@ -46,6 +46,10 @@
   cause, fix them in one pass, re-run only the failed specs, then run the affected suite once more.
   Run specs in parallel only if they share no database or state. Use a terse reporter with full logs
   in a file; prefer an agent that runs the tests and returns only the failure list.
+- Agents running DB tests at the same time never share a database server, even with separate database
+  names (its connection limit is shared). Give each its own memory-capped container and port, and brief
+  it with every connection variable (e2e too), at most 3 at first; otherwise run them in turn. "Too many
+  clients" on a shared server: re-run on a separate one before judging the code.
 - After any UI or user-facing flow change, run e2e verification without being asked: the affected
   specs of the project's e2e suite, or, if there is none, drive the real app (a browser for web,
   Accessibility automation for native apps) through the flows.
