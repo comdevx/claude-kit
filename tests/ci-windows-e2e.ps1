@@ -91,6 +91,21 @@ Check $ok 'session-start hook emits valid additionalContext JSON via Git Bash'
 $out2 = $payload | & $gitBash -c "bash '$((Fwd $kit))/hooks/session-start.sh' platform"
 Check ((($out2 | Out-String) -match 'additionalContext')) 'platform rules hook emits context (windows platform file)'
 
+# ---- no job queue on Windows: the registered guards allow everything, heavy-lock runs the command directly
+# (payload and script through files: Windows PowerShell 5.1 mangles quotes in arguments)
+$sh = Join-Path $root 'guards.sh'
+[IO.File]::WriteAllText($sh, @'
+for g in heavy-guard kill-guard; do
+  out=$(printf '%s' '{"tool_name":"Bash","tool_input":{"command":"make build; pkill -f x"}}' | bash "$1/hooks/$g.sh" 2>&1); echo "$g:$?:$out"
+done
+out=$(bash "$1/bin/heavy-lock" run -n build -- bash -c 'echo ran; exit 7' 2>&1); echo "run:$?:"$out
+'@.Replace("`r`n", "`n"))
+$g = (& $gitBash (Fwd $sh) (Fwd $kit) 2>&1 | Out-String)
+Write-Host $g
+Check ($g -match '(?m)^heavy-guard:0:\r?$') 'heavy-guard allows silently on Windows'
+Check ($g -match '(?m)^kill-guard:0:\r?$') 'kill-guard allows silently on Windows'
+Check ($g -match 'run:7:\[heavy-lock\] no job queue on Windows: running the command directly ran') 'heavy-lock run runs the command directly on Windows'
+
 # ---- doctor
 $doc = & $gitBash -c "bash '$((Fwd $kit))/bin/claude-kit' doctor" 2>&1 | Out-String
 Write-Host $doc

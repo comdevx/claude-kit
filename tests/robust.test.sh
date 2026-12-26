@@ -2,7 +2,7 @@
 . "$(dirname "${BASH_SOURCE[0]}")/helpers.sh"
 mk_kit; mk_projects
 H="$KIT/hooks"
-cases="session-start.sh:discipline session-start.sh:code session-start.sh:platform code-detect.sh:pretool code-detect.sh:posttool code-detect.sh:prompt lessons-index.sh: task-status.sh: stop-gate.sh:"
+cases="session-start.sh:discipline session-start.sh:code session-start.sh:platform code-detect.sh:pretool code-detect.sh:posttool code-detect.sh:prompt lessons-index.sh: task-status.sh: stop-gate.sh: heavy-guard.sh: kill-guard.sh:"
 for mode in $MODES; do
   for c in $cases; do
     s="${c%%:*}"; a="${c#*:}"

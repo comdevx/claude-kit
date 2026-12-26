@@ -1,0 +1,969 @@
+#!/usr/bin/env bash
+# heavy-lock: machine-wide queue for heavy jobs (compiles, test suites, encodes), shared by all sessions and terminals of a user.
+# One holder at a time per lock name, and all jobs of every name together draw from one machine budget.
+#
+# Usage:
+#   heavy-lock run [-n NAME] [-w N] [--bg] [--owner TEXT] -- CMD ARGS...   wait for the lock and N units, run CMD, exit with its code
+#   heavy-lock status [NAME]      print the holder of NAME or "free"; exit 0 free, 1 held
+#   heavy-lock status --all       print budget use, running jobs and waiters (in queue order) with what each waits for, the busy
+#                                 cores and who uses them outside the queue (takes about 1 s), what the budget is based on; exit 0
+#   -n NAME default "build". Compiles and image builds of all projects share "build"; for the rest use a name per project
+#           ("test-<project>"). A new name does not get around the queue: the budget counts the jobs of all names.
+#   -w N    weight in budget units (default 4): 1 a lock around something light, 2 one spec or a type check, 4 a test suite or an
+#           e2e run, 6 a native compile or an image build. Up to 6 it is clamped to what the --bg share leaves of the budget, so
+#           that a long --bg job never keeps an ordinary job out; above 6 to the whole budget. (A budget of 1 cannot be split:
+#           there --bg and other jobs take turns.)
+#   --bg    long background job (encode, long search): lower CPU priority (nice 15 instead of 5); all --bg jobs together get at
+#           most 0.4 of the budget
+# The budget: 0.85 units per core or 1 unit per 1.5 GB of RAM, whichever is less, at least 1 (4 cores and 8 GB: 3; 8 cores and
+#   16 GB: 6; 12 cores and 18 GB: 10). In a Linux container its CPU and memory limits count. First come, first served; only a job
+#   whose name is busy, or a --bg job over its share, is passed over.
+# Before a job starts, the machine is measured too: it also waits while other programs use the CPU or memory is critically low, but
+#   not longer than CPU_WAIT and MEM_WAIT below; then it starts with a warning.
+# Do not run servers or watchers under it: they would hold their name and units for as long as they live. A wait can take longer
+#   than a foreground tool call may last: run such a job in the background.
+# INT, TERM and HUP reach CMD and its children; name and units stay held until those are gone. Exit code: that of CMD, 75 if the
+#   wait timed out, 2 for a usage error, 130/143/129 after INT/TERM/HUP. After kill -9 of heavy-lock CMD runs on, uncounted.
+# Needs bash (3.2 or later) and perl, on macOS or Linux; everything else it asks the system is optional. On Windows (Git Bash),
+#   without perl, or if the queue directory cannot be made or written (a sandbox, a read-only home), there is no queue: `run` says
+#   so once and runs CMD directly.
+# Env:
+#   HEAVY_LOCK_DIR        lock directory (default ~/.cache/heavy-lock); lock file is <dir>/<NAME>.lock, NAME default "build"
+#   HEAVY_LOCK_TIMEOUT    seconds to wait (default 1800, 0 = forever); on timeout exit 75 naming the holder. A job that by then
+#                         lacks only free CPU or memory starts; time the queue lost to those checks never leads to exit 75
+#   HEAVY_LOCK_POLL       seconds between attempts (default 2)
+#   HEAVY_LOCK_BUDGET     machine budget in units (default: from cores and RAM, see limits); HEAVY_LOCK_BG_BUDGET  share of it
+#                         for --bg jobs (default 0.4 of the budget; at most the budget - 1, unless that is 0)
+#   HEAVY_LOCK_MEM_MIN    do not start below this % of available memory (default 10, 0 = no memory check)
+#   HEAVY_LOCK_MEM_WAIT   longest wait for memory in seconds (default 300); then start with a warning
+#   HEAVY_LOCK_CORES      how many cores may be busy (default: all the machine has, 0 = no CPU check). A job starts only if the
+#                         cores really busy + its weight (at most 6, or half of them) fit. Not for nested runs and
+#                         jobs started with -w 1 (one that is only clamped to 1 is checked)
+#   HEAVY_LOCK_CPU_WAIT   longest wait for free CPU in seconds (default 300, --bg 1200); then start with a warning. This and
+#                         MEM_WAIT count from when the shortage began, so jobs behind each other do not add up their waits
+#   HEAVY_LOCK_CPU_SETTLE after a start with such a warning the next job waits this long and measures again (default 12)
+#   HEAVY_LOCK_CPU_WARM   a job that started less than this many seconds ago counts with at least its weight (default 30)
+#   HEAVY_LOCK_CPU_TOOLS  tests only: directory with replacements for ps, iostat and sysctl (these are then used on Linux too)
+#   HEAVY_LOCK_ROOT       tests only: directory with a /proc and a /sys to read the machine from, as on Linux
+#   HEAVY_LOCK_KILL_WAIT  after INT/TERM/HUP: seconds to wait for processes CMD left behind before the units are freed (default 30)
+#   HEAVY_LOCK_HELD       set by heavy-lock for CMD (space-separated names); a nested run of a held name runs CMD directly,
+#                         a nested run of another name waits for that name only (no units; -w and --bg are ignored)
+# Contract: exclusive BSD flock(2) on the lock file (perl Fcntl flock; NOT lockf/fcntl, which do not exclude flock
+# on macOS). Any other tool that flock()s the same file shares the queue of that name (but takes no units).
+# <lock>.info (KEY=VALUE: OWNER PID SINCE WS_DIR CMD) is display only, written after acquiring, removed on release.
+set -uo pipefail
+
+LOCK_DIR="${HEAVY_LOCK_DIR:-${HOME:-}/.cache/heavy-lock}"
+TIMEOUT="${HEAVY_LOCK_TIMEOUT:-1800}"
+POLL="${HEAVY_LOCK_POLL:-2}"
+BUDGET="${HEAVY_LOCK_BUDGET:-}"         # empty = from the machine
+BG_BUDGET="${HEAVY_LOCK_BG_BUDGET:-}"
+MEM_MIN="${HEAVY_LOCK_MEM_MIN:-10}"
+MEM_WAIT="${HEAVY_LOCK_MEM_WAIT:-300}"
+CORES="${HEAVY_LOCK_CORES:-}"   # empty = ask the machine
+CPU_WARM="${HEAVY_LOCK_CPU_WARM:-30}"
+CPU_SETTLE="${HEAVY_LOCK_CPU_SETTLE:-12}"
+# Why there is no queue here ("" = there is one). Only builtins: see the rules in cmd_run. CLAUDE_KIT_OS: for tests, as in the hooks.
+NO_QUEUE=""
+case "${CLAUDE_KIT_OS:-}:$OSTYPE" in windows:*) NO_QUEUE="no job queue on Windows" ;; macos:*|linux:*) ;; *:msys*|*:cygwin*) NO_QUEUE="no job queue on Windows" ;; esac
+[ -n "$NO_QUEUE" ] || command -v perl >/dev/null 2>&1 || NO_QUEUE="no job queue without perl"
+[ -n "$NO_QUEUE${HOME:-}${HEAVY_LOCK_DIR:-}" ] || NO_QUEUE="no job queue without HOME"
+
+# Budget. Every job, waiting or running, has one record file <dir>/.budget/<seq>.<pid> that its helper keeps flock()ed
+# for life: an unlocked record belongs to a dead job and is ignored and removed, so a crash or kill -9 frees the units.
+# All decisions are made under a short flock on .budget/mutex. plan() replays the queue in arrival order and says who
+# may start now:
+#   - a waiter whose NAME is busy is passed over (it could not use the units);
+#   - a --bg waiter over the bg share is passed over too, but holds back the --bg jobs behind it;
+#   - the first waiter that only lacks units holds back everyone behind it, so small jobs cannot starve a big one.
+# A job takes its name and its units in the same step or takes neither, so nobody holds one while waiting for the
+# other. A nested job already holds things, hence: it takes no units, goes first for its name, and gives up (exit 75)
+# when the wait is a cycle (a -> b in one job, b -> a in another).
+#
+# Size of the budget (limits). It comes from the machine: 0.85 units per core and 1 unit per 1.5 GB of RAM, whichever is
+# less. Each record carries the budget its job was started with, so jobs with different budgets (an override, a copy from
+# before this rule, which used 10) can share a queue: each one starts only if the units in use + its own fit ITS budget.
+# (An old copy may win the race against a new one ahead of it when units become free; the new one is then next.)
+#
+# Machine check (gate). The budget knows only jobs of this queue, so the job next to start also looks at the machine: free
+# memory, and by a measurement (look, cpu_measure: 1 s of iostat for the total, two ps for who used it; on Linux /proc) whether busy cores + its
+# weight fit. One reading that fits is enough; otherwise the middle one of the last three decides, so a short spike or dip
+# does not. A job that just started may not show yet, so it counts with at least its weight: what it is seen using is in
+# the total already and is subtracted from its weight (cpu_load).
+#   - Only the first in line looks; those behind it wait for their turn, so nobody is overtaken. Exceptions: -w 1 jobs skip
+#     the CPU part, and a --bg job waiting for CPU reserves nothing: normal jobs pass it.
+#   - .budget/state (changed under the mutex, kept alive by the jobs waiting) holds since when memory (MEM) and CPU have been
+#     short. The longest wait counts from there, for everybody: once it is over, the jobs behind do not wait it out again.
+#   - A start in spite of a shortage is noted there too (FORCED). The next job then waits until that one shows its load and
+#     looks again, so the end of the wait does not release everybody at once.
+#   - At its timeout a job that lacks only this check starts at once, and has those ahead of it start first (PUSH).
+read -r -d '' LIB <<'PERL'
+use strict; use warnings; use Fcntl qw(:flock SEEK_SET O_WRONLY O_NONBLOCK); use IO::Handle; use Errno ();
+my $hires = eval { require Time::HiRes; 1 }; my $boot; # (a minimal Debian has perl without Time::HiRes)
+sub now { # seconds since 1970 with fractions
+  return Time::HiRes::time() if $hires;
+  require POSIX; my ($t) = POSIX::times(); $boot //= time - $t / 100; return $boot + $t / 100;
+}
+sub least { my ($x) = sort { $a <=> $b } @_; $x }
+sub nap { select(undef, undef, undef, $_[0]); }
+sub same_file { # is this handle still the file at that path? (someone may have deleted or recreated it)
+  my @h = stat $_[0]; my @p = stat $_[1]; return @h && @p && "@h[0, 1]" eq "@p[0, 1]";
+}
+# The queue directory (or a file in it) cannot be made or written: then there is no queue, and $NO_QUEUE says so and exits. Any other
+# trouble is an error, also this one once the job is in the queue ($NO_QUEUE is undef then).
+our $NO_QUEUE; my $qdir = $ARGV[0];
+sub broken { # what failed; $! says why
+  my ($what, $why) = ($_[0], "$!"); my $denied = grep { $!{$_} } qw(EACCES EPERM EROFS ENOSPC EDQUOT);
+  $NO_QUEUE->("the queue directory $qdir cannot be written ($why)") if $NO_QUEUE && ($denied || !-d $qdir);
+  die "heavy-lock: cannot $what: $why\n";
+}
+sub mutex { # the locked handle, or undef after ~2 s
+  my $d = shift;
+  for (1 .. 100) {
+    my $made = mkdir($d) || $!{EEXIST} ? 0 : $! + 0; open(my $m, ">>", "$d/mutex") or do { $! = $made if $made; broken("open $d/mutex"); };
+    return $m if flock($m, LOCK_EX | LOCK_NB) && same_file($m, "$d/mutex");
+    nap(0.02);
+  }
+  return undef;
+}
+sub records { # live records in arrival order; call under the mutex. $own (an ID) is returned without probing it
+  my ($d, $own) = @_; my @r;
+  opendir(my $h, $d) or return; my @n = sort grep { /^\d+\.\d+$/ } readdir $h; closedir $h;
+  for my $n (@n) {
+    open(my $f, "<", "$d/$n") or next;
+    if ($n ne $own && flock($f, LOCK_SH | LOCK_NB)) { unlink "$d/$n"; next; }
+    my %r = (ID => $n, PID => 0, AGE => time - (stat $f)[9], GATE => 0, CPUWAIT => 0, PUSH => 0, JOB => "", WEIGHT => 0, BG => 0, BUDGET => 1, BGCAP => 1, POLL => 2, STATE => "", NAME => "", HELD => "");
+    while (<$f>) { chomp; $r{$1} = $2 if /^([A-Z]+)=(.*)$/; }
+    # a waiter that stopped polling (suspended process) must not hold back the queue
+    next if $r{STATE} eq "WAIT" && $n ne $own && time - (stat $f)[9] > 30 + 3 * $r{POLL};
+    push @r, \%r;
+  }
+  return @r;
+}
+sub plan { # sets WHY of every waiter: go | name | bg | units
+  my ($dir, @r) = @_; my ($used, $bg, $full, $bgfull, %taken, %busy) = (0, 0, 0, 0);
+  my $cap = 9**9; # the smallest budget of those that may start now: a job behind them with a larger one must not take their units
+  my $blocked = sub { # shared probe: true while anyone holds the exclusive lock; a missing file is free
+    my $n = shift; return 1 if $taken{$n};
+    $busy{$n} //= do { my $h; open($h, "<", "$dir/$n.lock") && !flock($h, LOCK_SH | LOCK_NB) ? 1 : 0 };
+  };
+  for (grep { $_->{STATE} eq "RUN" } @r) { # (a running job keeps its name even if its lock file was deleted)
+    $used += $_->{WEIGHT}; $bg += $_->{WEIGHT} if $_->{BG}; $taken{$_->{NAME}} = 1;
+  }
+  my @w = grep { $_->{STATE} eq "WAIT" } @r;
+  for ((grep { !$_->{WEIGHT} } @w), (grep { $_->{WEIGHT} } @w)) {
+    my $w = $_->{WEIGHT};
+    if ($blocked->($_->{NAME})) { $_->{WHY} = "name"; next; }
+    if ($_->{BG} && ($bgfull || $bg + $w > $_->{BGCAP})) { $_->{WHY} = "bg"; $bgfull = 1; next; }
+    if ($w && ($full || $used + $w > least($_->{BUDGET}, $cap))) { $_->{WHY} = "units"; $full = 1 unless $_->{BG} && $_->{CPUWAIT}; next; }
+    $_->{WHY} = "go"; if ($_->{BG} && $_->{CPUWAIT}) { $bgfull = 1; next; }
+    $taken{$_->{NAME}} = 1; $used += $w; $bg += $w if $_->{BG}; $cap = least($cap, $_->{BUDGET}) if $w;
+  }
+  return ($used, $bg); # including the jobs that may start now
+}
+sub in_use { my ($bg, @r) = @_; my $n = 0; $n += $_->{WEIGHT} for grep { $_->{STATE} eq "RUN" && (!$bg || $_->{BG}) } @r; $n }
+sub label { my $r = shift; "'$r->{NAME}' " . ($r->{WEIGHT} ? "$r->{WEIGHT}u" : "nested") . ($r->{BG} ? " bg" : "")
+  . " $r->{OWNER} (pid $r->{PID}, since $r->{SINCE}, dir $r->{DIR}, cmd $r->{CMD})" }
+my $kid; # the command capture() is reading from: leader of its own process group, so that nothing of it is left behind
+sub end_kid { kill "KILL", -$kid if $kid; $kid = undef; }
+sub leave { end_kid(); exit 0; }
+sub capture { # output of a command; undef if it fails to start or is not done at $deadline. Calls $tick every 0.25 s.
+  my ($tick, $deadline, @cmd) = @_; my ($out, $in) = ("", ""); local $SIG{CHLD} = "IGNORE"; # no zombie, nothing to wait for
+  pipe(my $p, my $w) or return undef; defined(my $pid = fork) or return undef;
+  unless ($pid) {
+    setpgrp(0, 0); $SIG{$_} = "DEFAULT" for qw(CHLD PIPE);
+    open(STDOUT, ">&", $w) && open(STDERR, ">", "/dev/null") && exec { $cmd[0] } @cmd; kill "KILL", $$;
+  }
+  $kid = $pid; setpgrp($pid, 0); close $w; vec($in, fileno($p), 1) = 1; my $next = 0;
+  while ((my $left = $deadline - now()) > 0) {
+    if (now() >= $next) { $tick->(); $next = now() + 0.25; }
+    next unless select(my $ready = $in, undef, undef, $left < 0.25 ? $left : 0.25) > 0;
+    my $n = sysread($p, $out, 65536, length $out); next if !defined $n && $!{EINTR};
+    if (!$n) { $kid = undef; return $out; }
+  }
+  end_kid(); return undef;
+}
+sub tool { my ($n, $real) = @_; my $d = $ENV{HEAVY_LOCK_CPU_TOOLS} // ""; $d ne "" && ($n ne "sysctl" || -x "$d/$n") ? "$d/$n" : $real }
+sub sysctls { # the numbers behind these names; empty if unknown or not there by $end
+  my ($tick, $end, @names) = @_; my $s = tool("sysctl", "/usr/sbin/sysctl"); return unless -x $s;
+  return map { /^(\d+)$/ ? $1 : undef } split /\n/, capture($tick, $end, $s, "-n", @names) // "";
+}
+sub cpu_procs { # ps output -> pid => [parent, CPU seconds, program]
+  my %p;
+  for (split /\n/, shift) {
+    my ($pid, $parent, $t, $c) = /^\s*(\d+)\s+(\d+)\s+(?:\d+-)?([\d:.]+)\s*(.*)$/ or next;
+    my $s = /^\s*\d+\s+\d+\s+(\d+)-/ ? $1 * 24 : 0; my @t = split /:/, $t; unshift @t, 0 while @t < 3;
+    $c =~ s/.*\///; $c =~ tr/\x00-\x1f\x7f//d;
+    $p{$pid} = [$parent, (($s + $t[0]) * 60 + $t[1]) * 60 + $t[2], $c];
+  }
+  return \%p;
+}
+# ---- Linux: everything from /proc and /sys, no other program needed
+my $root = $ENV{HEAVY_LOCK_ROOT} // ""; my $linux = ($ENV{HEAVY_LOCK_CPU_TOOLS} // "") eq "" && ($root ne "" || $^O eq "linux");
+sub slurp { open(my $h, "<", "$root$_[0]") or return ""; local $/; my $x = <$h>; return $x // ""; }
+sub num { slurp($_[0]) =~ /^(\d+)\s*$/ ? $1 : undef } # "max" and -1 mean no limit
+sub cgroups { # directories whose limits for memory|cpu apply to this process: its own cgroup and those above it (v2 and v1)
+  my $c = shift; my $base = "/sys/fs/cgroup"; my %d = ($base => 1, "$base/$c" => 1); # (in a container its own path may not be visible)
+  for (split /\n/, slurp("/proc/self/cgroup")) {
+    my ($names, $path) = /^\d+:([^:]*):(\/.*)$/ or next; next if $path =~ /\/\.\.(\/|$)/;
+    next if $names ne "" && !grep { $_ eq $c } split /,/, $names;
+    my $top = $names eq "" ? $base : "$base/$c"; $path = "" if $path eq "/";
+    do { $d{"$top$path"} = 1; } while ($path =~ s/\/[^\/]*$//);
+  }
+  return grep { -d "$root$_" } sort keys %d;
+}
+sub cpu_limits { # [cores, directory] of each cgroup that has a limit
+  my @l;
+  for my $d (cgroups("cpu")) {
+    my ($q, $p) = slurp("$d/cpu.max") =~ /^(\d+) (\d+)/ ? ($1, $2) : (num("$d/cpu.cfs_quota_us"), num("$d/cpu.cfs_period_us"));
+    push @l, [$q / $p, $d] if $q && $p;
+  }
+  return @l;
+}
+sub mem_limits { # [bytes, directory] of each cgroup that may use less than the machine has
+  my $all = shift; return grep { $_->[0] && $_->[0] < $all } map { [num("$_/memory.max") // num("$_/memory.limit_in_bytes"), $_] } cgroups("memory");
+}
+sub meminfo { my %m = slurp("/proc/meminfo") =~ /^(Mem\w+):\s*(\d+) kB/mg; return map { defined $_ ? $_ * 1024 : undef } @m{qw(MemTotal MemAvailable)}; }
+sub linux_cpus { # number => [busy, total] ticks of each CPU this process may use
+  my %c;
+  for (split /\n/, slurp("/proc/stat")) {
+    my ($n, $v) = /^cpu(\d+) +([\d ]+)$/ or next; my @f = split " ", $v; next if @f < 4; $#f = 7 if @f > 8; # (guest time is part of user time)
+    my $all = 0; $all += $_ for @f; $c{$n} = [$all - $f[3] - ($f[4] // 0), $all];
+  }
+  my ($l) = slurp("/proc/self/status") =~ /^Cpus_allowed_list:\s*([\d,-]+)/m;
+  my %may = map { $_ => 1 } map { /(\d+)-(\d+)/ ? $1 .. $2 : $_ } split /,/, $l // "";
+  # Only if the list is the shorter one: it may name CPUs that are not there, and lxcfs numbers a container's CPUs from 0
+  # in /proc/stat but not in the list.
+  if (keys %may < keys %c) { my %k = map { $_ => $c{$_} } grep { $c{$_} } keys %may; %c = %k if %k; }
+  return \%c;
+}
+sub linux_machine { # cores and bytes of RAM for this process, then those of the whole machine
+  my $n = keys %{linux_cpus()}; my ($ram) = meminfo(); return (undef) x 4 unless $n || $ram;
+  my ($cores) = least(grep { $_ } $n, $n ? map { $_->[0] } cpu_limits() : ()); my $full;
+  if ($ram) { # the kernel keeps up to about 5% for itself: round up to a size that is sold
+    my $gb = $ram / 2**30; my $step = 1; $step *= 2 while $step * 16 < $gb; my $k = int($gb / $step); $k++ if $k * $step < $gb; $full = $k * $step * 2**30;
+    $full = $ram if $ram < 0.92 * $full; # an odd size, such as that of a virtual machine
+  }
+  return ($cores && 0 + sprintf("%.2f", $cores), least(grep { $_ } $full, map { $_->[0] } $ram ? mem_limits($ram) : ()), $n || undef, $full);
+}
+sub linux_memory { # % of memory available, of the machine or of the tightest cgroup; file cache counts as available
+  my ($all, $free) = meminfo(); return undef unless $all && defined $free; my @p = 100 * $free / $all;
+  for (mem_limits($all)) {
+    my ($max, $d) = @$_; my $used = num("$d/memory.current") // num("$d/memory.usage_in_bytes") // next;
+    my %s = slurp("$d/memory.stat") =~ /^(\w+) (\d+)$/mg; $used -= $s{"total_$_"} // $s{$_} // 0 for qw(inactive_file active_file slab_reclaimable);
+    push @p, $used <= 0 ? 100 : $used < $max ? 100 * ($max - $used) / $max : 0;
+  }
+  return int least(@p);
+}
+sub linux_procs { # like cpu_procs; these times count 100 per second on every Linux machine we may meet
+  my %p; opendir(my $h, "$root/proc") or return {};
+  for (grep { /^\d+$/ } readdir $h) {
+    my ($c, $parent, $u, $s) = slurp("/proc/$_/stat") =~ /^\d+ \((.*)\) \S (\d+)(?: \S+){9} (\d+) (\d+) /s or next;
+    $c =~ tr/\x00-\x1f\x7f//d; $p{$_} = [$parent, ($u + $s) / 100, $c];
+  }
+  return \%p;
+}
+# *_sample: watch the machine for about 1 s: (processes before, processes after, seconds between, busy cores); empty if
+# something fails or it is not done by $end.
+sub linux_sample { # with a CPU limit, a core counts as free only if both the machine and the limit leave room for it
+  my ($cores, $tick, $end) = @_; my @lim = cpu_limits();
+  my $used = sub { map { my $d = $_->[1]; my $ns = num("$d/cpuacct.usage"); slurp("$d/cpu.stat") =~ /^usage_usec (\d+)/m ? $1 / 1e6 : $ns && $ns / 1e9 } @lim };
+  my $t = now(); my ($c0, $old) = (linux_cpus(), linux_procs()); my @u0 = $used->();
+  while ((my $left = $t + 1 - now()) > 0) { return if now() + $left > $end; $tick->(); nap($left < 0.25 ? $left : 0.25); }
+  my $s = now() - $t; my ($c1, $new) = (linux_cpus(), linux_procs()); my @u1 = $used->(); my @free = $cores; my ($n, $busy) = (0, 0);
+  for (keys %$c1) {
+    my $was = $c0->{$_} or next; my ($b, $all) = ($c1->{$_}[0] - $was->[0], $c1->{$_}[1] - $was->[1]);
+    next if $all <= 0; $n++; $busy += $b < 0 ? 0 : $b > $all ? 1 : $b / $all;
+  }
+  return unless $n;
+  push @free, $n - $busy; for (0 .. $#lim) { push @free, $lim[$_][0] - ($u1[$_] - $u0[$_]) / $s if $u1[$_] && $u0[$_]; }
+  return ($old, $new, $s, $cores - least(@free));
+}
+sub tools_sample { # macOS
+  my ($cores, $tick, $end) = @_; my ($ps, $io) = (tool("ps", "/bin/ps"), tool("iostat", "/usr/sbin/iostat"));
+  my $t = now(); my @ps = ($ps, "-axo", "pid=,ppid=,time=,comm=");
+  my $old = cpu_procs(capture($tick, $end, @ps) || return);
+  my @rows = grep { /^\s*\d+\s+\d+\s+\d+(\s|$)/ } split /\n/, capture($tick, $end, $io, qw(-n 0 -C -w 1 -c 2)) || return;
+  return unless @rows >= 2; # the first row is the average since boot
+  $t = now() - $t; my $new = cpu_procs(capture($tick, $end, @ps) || return);
+  my $idle = (split " ", $rows[-1])[2]; return if $idle > 100;
+  return ($old, $new, $t, (100 - $idle) / 100 * $cores);
+}
+sub job_marks { # PID...: lines "PID ... HEAVY_LOCK_JOBS=<marks of its jobs>" of those that have one; undef if not done by $end
+  my ($tick, $end, @pids) = @_; return capture($tick, $end, tool("ps", "/bin/ps"), "-wwEo", "pid=,command=", "-p", join ",", @pids) unless $linux;
+  return capture($tick, $end, $^X, "-e", <<'ENV', $root, @pids); # (in a process of its own: reading the environment of a stuck process may hang)
+    my $root = shift; for my $p (@ARGV) { open(my $h, "<", "$root/proc/$p/environ") or next; local $/; my $x = <$h> // ""; print "$p x HEAVY_LOCK_JOBS=$1\n" if $x =~ /(?:^|\0)HEAVY_LOCK_JOBS=([^\0\s]*)/; }
+ENV
+}
+sub machine { # cores, % of memory available, macOS memory pressure level; undef = unknown
+  my ($tick, $end, $mem) = @_; return ((linux_machine())[0], $mem ? linux_memory() : undef) if $linux;
+  return sysctls($tick, $end, "hw.logicalcpu", $mem ? qw(kern.memorystatus_level kern.memorystatus_vm_pressure_level) : ());
+}
+# The size of the budget: (units, units for --bg jobs, a line that explains them). $b and $g: what the environment sets, or "".
+sub limits {
+  my ($b, $g) = @_; my ($cores, $ram, $n, $full);
+  if ($linux) { ($cores, $ram, $n, $full) = linux_machine(); } else { my @v = sysctls(sub { }, now() + 2, qw(hw.logicalcpu hw.memsize)); ($cores, $ram) = @v if @v == 2; }
+  my $gb = sub { sprintf "%.4g GB RAM", $_[0] / 2**30 }; my $some = sub { my $u = int($_[0] + 1e-6); $u < 1 ? 1 : $u };
+  my @by; push @by, [$some->($cores * 0.85), "cores"] if $cores; push @by, [$some->($ram / 2**30 / 1.5), "RAM"] if $ram;
+  push @by, [10, "the default for an unknown machine"] if @by < 2; my $auto = least(map { $_->[0] } @by);
+  my $text = "machine: " . ($cores ? "$cores cores" : "unknown cores") . ", " . ($ram ? $gb->($ram) : "unknown RAM");
+  $text .= " (limits of this container; the whole machine: $n cores, " . $gb->($full) . ")" if $n && $full && ($cores < $n || $ram < $full);
+  $text .= "; budget from it: $auto (" . join(", ", map { "$_->[1]: $_->[0]" } @by) . ")";
+  if ($b ne "") { $text .= "; HEAVY_LOCK_BUDGET sets $b"; } else { $b = $auto; }
+  my $max = $b > 1 ? $b - 1 : 1; # one unit stays for the other jobs, whatever the environment says
+  if ($g ne "") { $text .= "; HEAVY_LOCK_BG_BUDGET sets $g for --bg" . ($g > $max ? ", at most $max counts" : ""); } else { $g = $some->($b * 0.4); }
+  return ($b, $g < $max ? $g : $max, $text);
+}
+# One reading, about 1 s; undef if anything fails or it is not done by $end. TOTAL: busy cores; SEEN: the part ps can assign to a process (it misses those
+# that ended meanwhile); USE: cores per running job; TOP: the biggest programs, [name, cores, pids, job or undef].
+sub cpu_measure {
+  my ($cores, $tick, $end, @r) = @_; local $ENV{LC_ALL} = "C";
+  my ($old, $new, $t, $total) = $linux ? linux_sample($cores, $tick, $end) : tools_sample($cores, $tick, $end);
+  return undef unless $t && $t > 0 && %$old && %$new;
+  my @run = grep { $_->{STATE} eq "RUN" && $_->{WEIGHT} } @r;
+  my %wrapper = map { $_->{PID} => $_ } @run; my %job = map { $_->{JOB} => $_ } grep { $_->{JOB} ne "" } @run;
+  my (%cpu, %of, %by); my %use = map { $_->{ID} => 0 } @run; my $seen = 0;
+  for my $pid (keys %$new) {
+    my ($now, $was) = ($new->{$pid}[1], $old->{$pid} ? $old->{$pid}[1] : 0); $was = 0 if $was > $now; # pid reused
+    next unless $now > $was; $cpu{$pid} = ($now - $was) / $t; $seen += $cpu{$pid};
+    for (my ($p, $n) = ($pid, 0); $p > 1 && $n < 200; $p = $new->{$p} ? $new->{$p}[0] : 0, $n++) {
+      if ($wrapper{$p}) { $of{$pid} = $wrapper{$p}; last; }
+    }
+  }
+  # a process whose parent has died is not below its wrapper any more, but carries the mark of its job (see marked)
+  my @lost = grep { !$of{$_} && $cpu{$_} >= 0.2 } keys %cpu;
+  if (@lost && %job) {
+    my $env = job_marks($tick, $end, @lost); return undef unless defined $env;
+    for (split /\n/, $env) {
+      my ($pid, $ids) = /^\s*(\d+)\s.* HEAVY_LOCK_JOBS=(\S*)/ or next;
+      my ($j) = grep { $_ } map { $job{$_} } split /:/, $ids; $of{$pid} = $j if $j;
+    }
+  }
+  for my $pid (keys %cpu) {
+    my $j = $of{$pid}; $use{$j->{ID}} += $cpu{$pid} if $j;
+    my $e = $by{$new->{$pid}[2] . "\n" . ($j ? $j->{ID} : "")} //= [$new->{$pid}[2], 0, [], $j && $j->{NAME}];
+    $e->[1] += $cpu{$pid}; push @{$e->[2]}, $pid;
+  }
+  my @top = grep { $_->[1] >= 0.2 } sort { $b->[1] <=> $a->[1] } values %by;
+  return { AT => time, TOTAL => $total, SEEN => $seen, USE => \%use, TOP => \@top };
+}
+sub cpu_user { my $e = shift; sprintf "'%s' %.1f cores (%s)", $e->[0], $e->[1], @{$e->[2]} == 1 ? "pid $e->[2][0]" : @{$e->[2]} . " processes" }
+sub cpu_load { # what a reading means for the jobs running now: (cores in use, the part only reserved)
+  my ($s, $warm, @r) = @_; my ($x, $new, $short, @base) = ($s->{TOTAL}, 0, 0); my %gone = %{$s->{USE}};
+  for (grep { $_->{STATE} eq "RUN" && $_->{WEIGHT} } @r) {
+    my $u = delete $gone{$_->{ID}};
+    if (!defined $u) { $new += $_->{WEIGHT}; } # started after the reading
+    elsif ($_->{AGE} < $warm) { $short += $_->{WEIGHT} - $u if $u < $_->{WEIGHT}; push @base, $_->{UNSEEN}; }
+  }
+  $x -= $_ for values %gone; $x = 0 if $x < 0; # ended since
+  # Busy, but no process to be seen, and more so than before the first of the young jobs started (UNSEEN): these are
+  # probably short-lived children of theirs, so do not count them twice. Only if that is known for every young job.
+  if (@base && !grep { !defined } @base) {
+    my ($base) = sort { $a <=> $b } @base; my $more = $s->{TOTAL} - $s->{SEEN} - $base;
+    $short -= $more if $more > 0; $short = 0 if $short < 0;
+  }
+  return ($x + $new + $short, $new + $short);
+}
+PERL
+
+# Helper process: opens the lock file (perl marks fd>2 close-on-exec), polls for flock(LOCK_EX|LOCK_NB) plus budget
+# units, prints "BUSY" once if it had to wait (the reason is in <state>.why), then "LOCKED" (or "TIMEOUT"), and keeps
+# the lock until the wrapper ends it with USR1 or dies: it exits as soon as getppid() changes, so kill -9 of the wrapper
+# releases the lock within ~0.25 s even if CMD lives on. It survives the signals that reach a whole process group
+# (Ctrl-C, a closed terminal, a harness killing the group), because CMD may outlive those, and SIGPIPE, because the
+# wrapper may be gone. Before printing LOCKED/TIMEOUT it also writes
+# that word to a state file (atomic rename): the FIFO line can be lost, because a `read -t` that times out mid-line
+# discards the bytes it already consumed (bash 3.2; bash 5 keeps them as a partial line).
+# The state file is authoritative; the FIFO only wakes the wrapper. The same goes for BUSY: <state>.busy counts the
+# messages to show. More lines: TICK, because the wrapper waits for nothing but the next line (see next_line): every
+# second, while CMD runs every 0.25 s (at first faster, so that a short job is not held up); BYE when the lock and the
+# units are free again.
+# Why the lock is held by this helper (wrapper side) and not inherited by CMD: a build may spawn long-lived
+# daemons (container VMs, dev servers); if they inherited the fd they would keep the queue blocked after the job
+# finished. Holding in the wrapper ties the lock to the job's lifetime exactly.
+read -r -d '' HELPER <<'PERL'
+my ($dir, $timeout, $poll, $ppid, $state, $memmin, $memwait, $limit, $cpuwait, $warm, $settle, %me) = @ARGV;
+my ($file, $bdir, $nested) = ("$dir/$me{NAME}.lock", "$dir/.budget", $me{WEIGHT} == 0);
+my ($rec, $rh, $f); my ($ticked, $every) = (0, 1);
+# the channel of the wrapper; not blocking, so that this process never hangs on one that has stopped reading
+(my $ch = $state) =~ s/[^\/]*$/ch/; sysopen(STDOUT, $ch, O_WRONLY | O_NONBLOCK) or die "heavy-lock: cannot open $ch: $!\n"; STDOUT->autoflush(1);
+$SIG{USR1} = \&leave; $SIG{PIPE} = "IGNORE";
+for my $s (qw(INT HUP QUIT TERM)) { # survive, and tell the wrapper that the whole group got it (see on_sig)
+  next if $s eq "HUP" && ($SIG{HUP} // "") eq "IGNORE"; # nohup (INT and QUIT are ignored in any job bash starts with &)
+  $SIG{$s} = sub { if (open(my $o, ">", "$state.got.$s")) { close $o; } };
+}
+my $self = $$; END {
+  if ($$ == $self) { # (no more marks: the wrapper removes the directory after BYE)
+    $SIG{$_} = "IGNORE" for qw(INT HUP QUIT TERM USR1); unlink $rec if defined $rec; close $rh if $rh; close $f if $f; print "BYE\n";
+  }
+}
+sub tidy { # the wrapper was killed: remove its temp directory
+  (my $d = $state) =~ s/\/[^\/]*$//; opendir(my $h, $d) or return; unlink map { "$d/$_" } grep { !/^\.\.?$/ } readdir $h; rmdir $d;
+}
+sub note { # dies (dropping the lock) if the state cannot be recorded, so the wrapper reports "helper failed"
+  my ($to, $text) = @_;
+  open(my $o, ">", "$to.tmp") or die "heavy-lock: cannot write $to.tmp: $!\n";
+  print $o "$text\n"; close($o) or die "heavy-lock: cannot write $to.tmp: $!\n";
+  rename("$to.tmp", $to) or die "heavy-lock: cannot rename $to.tmp: $!\n";
+}
+sub mark { note($state, $_[0]) }
+sub put { # (re)write our record in place: the flock is on this inode
+  my $was = $me{STATE} // ""; $me{STATE} = shift; my @t = gmtime;
+  $me{SINCE} = sprintf "%04d-%02d-%02dT%02d:%02d:%02dZ", $t[5] + 1900, $t[4] + 1, @t[3, 2, 1, 0] if $me{STATE} ne $was;
+  seek($rh, 0, SEEK_SET); truncate($rh, 0);
+  print $rh map { "$_=$me{$_}\n" } sort keys %me;
+  $rh->flush or broken("write $rec");
+}
+sub cycle { # does the holder of $me{NAME} (transitively) wait for a name our own job holds?
+  my @r = grep { $_->{STATE} eq "WAIT" && $_->{ID} ne $me{ID} } @_;
+  my %mine = map { $_ => 1 } split ' ', $me{HELD}; my (%seen, @q); @q = ($me{NAME});
+  while (defined(my $n = shift @q)) {
+    next if $seen{$n}++;
+    for my $r (grep { index(" $_->{HELD} ", " $n ") >= 0 } @r) {
+      return "'$n' waits for '$r->{NAME}', which this job holds" if $mine{$r->{NAME}};
+      push @q, $r->{NAME};
+    }
+  }
+  return "";
+}
+sub open_lock { open($f, ">>", $file) or broken("open $file") }
+$NO_QUEUE = sub { note("$state.why", $_[0]); mark("NOQUEUE"); print "NOQUEUE\n"; exit 0; };
+open_lock();
+tr/\r\n/  / for @me{qw(OWNER DIR CMD)};
+$me{POLL} = $poll; $me{ID} = "";
+my $t0 = time; my $busy = 0;
+$limit += 0 if $limit ne ""; $limit = 0 if $nested; # (also 0 for a job started with -w 1)
+$me{GATE} = $limit ne "0" ? 1 : 0; $me{CPUWAIT} = $me{PUSH} = 0;
+sub need { my ($cap) = sort { $a <=> $b } 6, $_[0] / 2; return ($me{WEIGHT} < $cap ? $me{WEIGHT} : $cap, $cap); } # free cores to start with
+my ($cores, $low, $looked); # by the last look: cores of the machine, "" or why memory is low; is that still unused?
+my (@s, $fresh, $short, $warn, $turn0, $saidhold); # CPU readings; is the last one unused?; what is short, for the warning
+my %from; # since when this job itself has been waiting for MEM, CPU
+my %st;   # .budget/state, see above
+sub watch { # called at least every 0.25 s
+  if (getppid() != $ppid) { tidy(); leave(); }
+  if (abs(now() - $ticked) >= $every) { $ticked = now(); syswrite(STDOUT, "TICK\n"); }
+}
+sub load_state { # (a file that no waiting job has touched for a while is from an earlier shortage)
+  %st = (); my $x = "$bdir/state"; open(my $i, "<", $x) or return;
+  return if time - (stat $i)[9] > 30 + 3 * $poll; while (<$i>) { $st{$1} = $2 if /^([A-Z]+)=(.*)$/; }
+}
+sub save_state { my $o; open($o, ">", "$bdir/state") && print $o map { "$_=$st{$_}\n" } grep { defined $st{$_} } sort keys %st; }
+sub waited { # MEM|CPU: how long that has been short, for this job or for the queue
+  my $k = shift; my $t = $from{$k} // time; $t = $st{$k} if $st{$k} && $st{$k} < $t; return time - $t;
+}
+sub due { $timeout > 0 && now() - $t0 >= $timeout } # (time() can lag behind now() on Linux)
+sub busy_text { my ($x, $of) = @_; sprintf "CPU still busy (%.1f of %s cores, this job needs %s)", $x, $of, (need($of))[0] }
+sub force { # start in spite of a shortage
+  $st{CPU} //= $from{CPU} if $short =~ /^CPU/; $warn = "$short after $_[0]s; starting anyway"; @st{qw(FORCED BY)} = (time, $me{NAME}); return "";
+}
+sub time_out { # the time is up, for this job or one behind it: start with what is known, own look or not
+  $short ||= $st{MEM} ? "memory still low" : $st{CPU} && $st{BUSY} ? busy_text(split / /, $st{BUSY}) : "";
+  return force(int(now() - $t0)) if $short;
+  $warn = "no time left to check free CPU and memory after " . int(now() - $t0) . "s; starting anyway"; return "";
+}
+# Look at the machine, never under the mutex: a tool may hang. One limit of 3 s for everything (less if the timeout comes
+# first); if it is not met or a tool fails, this job is not checked any more.
+sub look {
+  my ($cpu, @r) = @_; my $end = now() + 3; my $n;
+  $end = $t0 + $timeout if $timeout > 0 && $t0 + $timeout < $end;
+  ($cores, my ($level, $pressure)) = machine(\&watch, $end, $memmin > 0);
+  if ($cores) {
+    $low = $memmin <= 0 ? "" : defined $level && $level < $memmin ? "$level% available" : ($pressure // 0) >= 4 ? "critical memory pressure" : "";
+    $cpu = 0 if !$me{GATE} || $low && waited("MEM") < $memwait; # not needed yet
+    if (!$cpu || ($n = cpu_measure($cores, \&watch, $end, @r))) { $looked = 1; if ($n) { push @s, $n; $fresh = 1; } return; }
+  }
+  $me{GATE} = $memmin = 0 unless due();
+}
+sub gate { # the queue lets this job start; does the machine? "" = yes, "look"/"memory" = look() first, "turn", or what it waits for
+  my @r = @_; return "" if $nested || !$me{GATE} && $memmin <= 0;
+  my $now = $looked; $looked = 0; $low = "" unless $now || $st{MEM}; my $inline = $me{GATE} || $low; # (-w 1 waits in line only while memory is low)
+  my @next = grep { $_->{STATE} eq "WAIT" && $_->{WHY} eq "go" && $_->{WEIGHT} && ($low || $_->{GATE}) } @r;
+  my ($first) = ((grep { !($_->{BG} && $_->{CPUWAIT}) } @next), @next);
+  return "turn" if $inline && $first->{ID} ne $me{ID};
+  if ($now && !$low) { delete $st{MEM}; $short = undef if ($short // "") =~ /^memory/; }
+  $short = "memory still low ($low)" if $low;
+  return time_out() if due() || $inline && grep { $_->{PUSH} } @r;
+  my $settled = ($st{FORCED} // 0) + $settle;
+  if ($inline && time < $settled) {
+    $short ||= "job '$st{BY}' started on a busy machine less than ${settle}s before"; return "the load of job '$st{BY}' to show, which started on a busy machine";
+  }
+  @s = grep { $_->{AT} >= $settled && time - $_->{AT} <= 10 + 3 * $poll } @s;
+  if (!$now) {
+    my $l = $me{GATE} && !@s ? load_shared() : undef; return "look" unless $l && $l->{AT} >= $settled;
+    @s = ($l); $fresh = 1; return "memory";
+  }
+  if ($low) { $from{MEM} //= time; $st{MEM} //= $from{MEM}; return "memory to recover ($low)" if waited("MEM") < $memwait; }
+  return $low ? force(waited("MEM")) : "" unless $me{GATE};
+  $from{CPU} //= time; return "look" unless $fresh && @s; $fresh = 0;
+  my @x = sort { $a->[0] <=> $b->[0] } map { [cpu_load($_, $warm, @r)] } @s > 3 ? @s[-3 .. -1] : @s;
+  my $of = $limit eq "" ? $cores : $limit; my ($need, $cap) = need($of);
+  my ($x, $kept) = @{$x[@x / 2]}; my $room = $of + $cores / 200 - $x; # (a little slack, because iostat rounds)
+  if (@x != 2) {
+    delete $st{CPU} if $room >= $cap; # any job would fit: the shortage is over
+    return $low ? force(waited("MEM")) : "" if $room >= $need;
+  }
+  $short = busy_text($x, $of); $st{BUSY} = "$x $of";
+  return force(waited("CPU")) if waited("CPU") >= $cpuwait;
+  return "look" if @x < 3;
+  $st{CPU} //= $from{CPU};
+  my @top = map { cpu_user($_) . ($_->[3] ? " of job '$_->[3]'" : " outside the queue") } @{$s[-1]{TOP}};
+  return sprintf "free CPU: %.1f of %s cores are in use%s, this job needs %s%s", $x, $of,
+    $kept >= 0.05 ? sprintf(" (%.1f of them reserved for jobs that just started)", $kept) : "", $need,
+    @top ? "; top users: " . join(", ", @top > 5 ? @top[0 .. 4] : @top) : "";
+}
+sub share_load { # leave the last reading to the next in line (under the mutex)
+  return unless @s; my $l = $s[-1]; return if time - $l->{AT} > 5;
+  $me{UNSEEN} = $l->{TOTAL} > $l->{SEEN} ? $l->{TOTAL} - $l->{SEEN} : 0;
+  open(my $o, ">", "$bdir/load") or return;
+  print $o "$_ $l->{$_}\n" for qw(AT TOTAL SEEN); print $o "USE $_ $l->{USE}{$_}\n" for keys %{$l->{USE}};
+  close $o;
+}
+sub load_shared {
+  open(my $i, "<", "$bdir/load") or return undef; my %l = (USE => {}, TOP => []);
+  while (<$i>) { if (/^USE (\S+) (\S+)$/) { $l{USE}{$1} = $2; } elsif (/^(\w+) (\S+)$/) { $l{$1} = $2; } }
+  return undef if grep { !defined $l{$_} } qw(AT TOTAL SEEN); my $age = time - $l{AT};
+  return $age >= 0 && $age <= 5 ? \%l : undef;
+}
+# Is it only a waiting job (or nothing) that is in the way of this one? Then the machine check holds up the queue, and that
+# time does not count towards exit 75.
+my ($held, $lost, $seen) = (0, 0, time);
+sub only_held {
+  my ($mine, @r) = @_; return 1 if $mine->{WHY} eq "go"; my %c = %$mine;
+  return 0 unless grep { $_->{STATE} eq "WAIT" && $_->{WHY} eq "go" && $_->{WEIGHT} && $_->{ID} lt $me{ID} } @r;
+  plan($dir, (grep { $_->{STATE} eq "RUN" } @r), \%c); return $c{WHY} eq "go";
+}
+while (1) {
+  my $why = "the queue lock $bdir/mutex"; my $gate = ""; my $now = time; $lost += $now - $seen if $held; $seen = $now; $held = 0;
+  if (my $m = mutex($bdir)) {
+    unless (defined $rh) { # join the queue: created and locked under the mutex, so nobody sees it unlocked
+      my @r = records($bdir, ""); my $seq = 1 + (@r ? (split /\./, $r[-1]{ID})[0] : 0);
+      $me{ID} = sprintf "%012d.%d", $seq, $$;
+      open($rh, ">", "$bdir/$me{ID}") or broken("write $bdir/$me{ID}");
+      $rec = "$bdir/$me{ID}"; flock($rh, LOCK_EX | LOCK_NB) or die "heavy-lock: cannot lock $rec: $!\n";
+      put("WAIT"); $NO_QUEUE = undef;
+    }
+    utime(undef, undef, $rec);
+    load_state(); my $late = due() || waited("CPU") >= $cpuwait;
+    if ($me{CPUWAIT} && $late) { $me{CPUWAIT} = 0; put("WAIT"); } # waited long enough: an ordinary place in the queue
+    my @r = records($bdir, $me{ID}); plan($dir, @r);
+    my ($mine) = grep { $_->{ID} eq $me{ID} } @r;
+    $held = !$nested && $mine && only_held($mine, @r); my $push = $held && due() ? 1 : 0;
+    if ($push != $me{PUSH}) { $me{PUSH} = $push; put("WAIT"); }
+    # our record vanished (someone cleared the cache directory): join again on the next try
+    if ($mine) { $why = $mine->{WHY}; } else { undef $rh; undef $rec; $why = "a new place in the queue"; }
+    if ($why eq "go") {
+      $gate = gate(@r);
+      if ($gate eq "look" || $gate eq "memory") { save_state(); close($m); look($gate eq "look", @r); next; } # then see what the queue says now
+      open_lock() unless same_file($f, $file);
+      if ($gate eq "turn") { }
+      elsif ($gate) { $why = $gate; if ($why !~ /^memory/ && !$late && !$me{CPUWAIT}) { $me{CPUWAIT} = 1; put("WAIT"); } }
+      elsif (flock($f, LOCK_EX | LOCK_NB)) { share_load(); save_state(); put("RUN"); close($m); last; } # name and units in one step
+      else { $why = "name"; $held = 0; $warn = undef; }
+    } elsif ($held) { $gate = "turn"; }
+    if ($gate eq "turn") {
+      my ($first) = grep { $_->{STATE} eq "WAIT" && $_->{WHY} eq "go" && $_->{ID} ne $me{ID} } @r; $turn0 //= time;
+      $why = "its turn: job '$first->{NAME}' is to start first, which waits for free CPU or memory";
+    }
+    if ($me{GATE} || $gate) { save_state(); } # (also keeps the file alive)
+    if ($nested && $why eq "name" && (my $c = cycle(@r))) {
+      put("GONE"); note("$state.why", "deadlock: $c"); mark("TIMEOUT"); print "TIMEOUT\n"; exit 0;
+    }
+    if ($why eq "units" || $why eq "bg") {
+      my $bg = $why eq "bg"; my @h = grep { $_->{STATE} eq "RUN" && $_->{WEIGHT} && (!$bg || $_->{BG}) } @r;
+      $why = "$me{WEIGHT} of " . ($bg ? "$me{BGCAP} background" : "$me{BUDGET} machine") . " units (" . in_use($bg, @r)
+        . " in use" . (@h ? ", held by " . join("; ", map { label($_) } @h) : "") . ")";
+    }
+    close($m); # explicitly: perl keeps a variable declared in the if condition alive through the nap below
+  }
+  # say once what it waits for, and once more when that is the machine; a turn that comes within seconds is not worth a line
+  if ($gate eq "turn" ? !$busy && time - $turn0 >= 5 : $gate ? !$saidhold++ : !$busy) { note("$state.why", $why); note("$state.busy", ++$busy); print "BUSY\n"; }
+  if ($timeout > 0 && !$held && time - $t0 - $lost >= $timeout) { note("$state.why", $why); mark("TIMEOUT"); print "TIMEOUT\n"; exit 0; }
+  my $until = time + ($gate eq "turn" && $poll > 1 ? 1 : $poll);
+  do { nap(0.25); watch(); } while (time < $until);
+}
+note("$state.warn", $warn) if $warn;
+mark("LOCKED"); print "LOCKED\n";
+my $from = now();
+while (1) { my $n = abs(now() - $from) / 20; $every = $n < 0.01 ? 0.01 : $n > 0.25 ? 0.25 : $n; nap($every); watch(); }
+PERL
+
+# `status --all`
+read -r -d '' STATUS_ALL <<'PERL'
+my ($dir, $budget, $bgcap, $limit) = @ARGV; ($budget, $bgcap, my $why) = limits($budget, $bgcap);
+$NO_QUEUE = sub { print "$_[0]: commands run directly\n"; exit 0; }; my $m = mutex("$dir/.budget");
+unless ($m) { print STDERR "heavy-lock: the queue lock $dir/.budget/mutex is busy, try again\n"; exit 2; }
+my @r = records("$dir/.budget", ""); plan($dir, @r); close $m;
+my @run = grep { $_->{STATE} eq "RUN" } @r; my @wait = grep { $_->{STATE} eq "WAIT" } @r;
+printf "budget: %d of %d units in use (bg %d of %d), %d running, %d waiting\n",
+  in_use(0, @r), $budget, in_use(1, @r), $bgcap, scalar @run, scalar @wait;
+print "$why\n";
+print "running: " . label($_) . "\n" for @run;
+my %for = (go => "about to start (or waiting for memory or free CPU)", name => "waiting for the name", bg => "waiting for bg units", units => "waiting for units");
+print "waiting: " . label($_) . " - " . ($_->{WHY} eq "go" && $_->{CPUWAIT} ? "waiting for free CPU" : $for{$_->{WHY}}) . "\n" for @wait;
+$limit += 0 if $limit ne ""; exit 0 if $limit eq "0"; STDOUT->flush; my $end = now() + 3;
+my ($cores) = machine(sub { }, $end, 0); my $l = $cores && cpu_measure($cores, sub { }, $end, @r);
+unless ($l) { print "cpu: could not be measured\n"; exit 0; }
+printf "cpu: %.1f of %s cores busy%s\n", $l->{TOTAL}, $cores, $limit eq "" || $limit == $cores ? "" : " (limit $limit)";
+my @out = grep { !$_->[3] } @{$l->{TOP}}; print "outside the queue: " . cpu_user($_) . "\n" for @out > 5 ? @out[0 .. 4] : @out;
+PERL
+
+# Fast single try, for `status`: exit 0 if the lock was free (and released again), 1 if held. A shared lock, so two
+# probes never see each other as a holder.
+# (If the file cannot be written, reading will do; a file that is not there and cannot be made is nobody's lock.)
+PROBE='use Fcntl qw(:flock); my ($p) = @ARGV; my $f; open($f, ">>", $p) || open($f, "<", $p) && !-d $f or exit(-e $p ? 2 : 0); exit(flock($f, LOCK_SH|LOCK_NB) ? 0 : 1);'
+
+info_get() { # file key
+  [ -f "$1" ] && sed -n "s/^$2=//p" "$1" | head -1
+}
+holder_text() { # info file (no command and no $(...) in here: rule 5 in cmd_run)
+  local i="$1" o="" p="" s="" d="" c="" l
+  [ ! -f "$i" ] || while IFS= read -r l; do
+    case "$l" in OWNER=*) o="${o:-${l#*=}}" ;; PID=*) p="${p:-${l#*=}}" ;; SINCE=*) s="${s:-${l#*=}}" ;; WS_DIR=*) d="${d:-${l#*=}}" ;; CMD=*) c="${c:-${l#*=}}" ;; esac
+  done 2>/dev/null <"$i"
+  if [ -z "$o$p$s$d$c" ]; then echo "an unknown holder (no info file)"; return; fi
+  echo "${o:-unknown} (pid ${p:-?}, since ${s:-?}, dir ${d:-?}, cmd ${c:-?})"
+}
+
+check_numbers() { # name value min ... : a typo in the env or in -w is a usage error, not a silently different budget
+  while [ $# -gt 0 ]; do
+    case "$2" in ''|*[!0-9]*|??????????*) echo "heavy-lock: $1 must be a whole number (got '$2')" >&2; exit 2 ;; esac
+    [ "$2" -ge "$3" ] || { echo "heavy-lock: $1 must be at least $3 (got '$2')" >&2; exit 2; }
+    shift 3
+  done
+}
+
+cmd_status() {
+  if [ -n "$NO_QUEUE" ]; then
+    if [ "${1:-}" = --all ]; then echo "$NO_QUEUE: commands run directly"; else echo "[heavy-lock] $NO_QUEUE" >&2; echo free; fi; exit 0
+  fi
+  if [ "${1:-}" = --all ]; then
+    check_numbers HEAVY_LOCK_BUDGET "${BUDGET:-1}" 1 HEAVY_LOCK_BG_BUDGET "${BG_BUDGET:-1}" 1 HEAVY_LOCK_CORES "${CORES:-0}" 0
+    mkdir -p "$LOCK_DIR" 2>/dev/null; perl -e "$LIB$STATUS_ALL" "$LOCK_DIR" "$BUDGET" "$BG_BUDGET" "$CORES"; exit $?
+  fi
+  local name="${1:-build}" lock
+  lock="$LOCK_DIR/$name.lock"; mkdir -p "$LOCK_DIR" 2>/dev/null
+  if perl -e "$PROBE" "$lock"; then echo free; exit 0; fi
+  echo "'$name' held by $(holder_text "$lock.info")"; exit 1
+}
+
+# Which processes belong to a job? Walking down from CMD is not enough: when a signal has ended the shell in between, its
+# children belong to launchd (parent pid 1) and no walk finds them. So a job is recognized by what survives reparenting:
+#   - an open file: CMD inherits a descriptor (number 100 or higher) of $sf.job. Lost by programs that close descriptors
+#     when they start others (python, node).
+#   - an environment entry HEAVY_LOCK_JOBS with the job's id. macOS hides the environment of its own programs (/bin/sh).
+#   - after a signal to the whole process group: orphans in that group that started after CMD. May include a process of
+#     another job started by the same shell, so these are waited for but never signalled.
+# Missed only if all fail: an Apple program, started by python or node outside the group, whose parent has died.
+limited() { # CMD ARG...: its output, for at most 5 s: lsof and ps can hang (dead network drive, stuck process)
+  perl -e 'my $p = open(my $h, "-|", @ARGV) or exit 1; $SIG{ALRM} = sub { kill "KILL", $p, $$ }; alarm 5; print while <$h>; close $h or exit 1' "$@"
+}
+marked() { # STATEFILE: pids that carry the open file or the environment entry
+  local id="${1%/state}"; id="${id##*/}" # the name of the temp directory: unique, without spaces
+  if [ -n "$LINUX" ]; then perl -e "$PROCS" marked "$id"; return; fi
+  PATH="$PATH:/usr/sbin" limited lsof -t -- "$1.job" 2>/dev/null
+  limited env LC_ALL=C ps -axwwEo pid=,command= | awk -v id="$id" 'match($0, / HEAVY_LOCK_JOBS=[^ ]*/) && index(substr($0, RSTART, RLENGTH) ":", ":" id ":") { print $1 }'
+}
+# On Linux from /proc: a minimal system has neither ps nor lsof, and theirs differ.
+case "$OSTYPE" in linux*) LINUX=1 ;; *) LINUX="" ;; esac
+read -r -d '' PROCS <<'PERL'
+use strict; my ($what, $id) = @ARGV; my (@l, %session); $| = 1; alarm 5; # (reading the environment of a stuck process may hang)
+for my $p (grep { /^\d+$/ } do { opendir(my $h, "/proc") or exit 1; readdir $h }) {
+  my $read = sub { open(my $f, "<", "/proc/$p/$_[0]") or return ""; local $/; my $x = <$f>; defined $x ? $x : "" };
+  if ($what eq "marked") {
+    my $hit = 0; if (opendir(my $h, "/proc/$p/fd")) { for (readdir $h) { my $to = readlink "/proc/$p/fd/$_"; $hit = 1 if defined $to && $to =~ m{/\Q$id\E/state\.job$}; } }
+    print "$p\n" if $hit || $read->("environ") =~ /(?:^|\0)HEAVY_LOCK_JOBS=[^\0]*:\Q$id\E(?::|\0|$)/; next;
+  }
+  my ($state, $rest) = $read->("stat") =~ /^\d+ \(.*\) (\S) (.*)/s or next; my @f = split " ", $rest;
+  $session{$p} = $f[2]; push @l, [$p, @f[0, 1], $state, $f[18]];
+}
+# An orphan goes to process 1 (seen by orphans()) or, on many desktops, to another "subreaper": then its parent is in another session.
+for (@l) { my ($p, $up) = @$_; print "@$_ - - - - ", defined $session{$up} && $session{$up} != $session{$p} ? 1 : 0, "\n"; }
+PERL
+procs() { # all processes: PID PARENT GROUP STATE, start time in 5 words, and on Linux 1 = its own parent has died
+  if [ -n "$LINUX" ]; then perl -e "$PROCS" list; else limited env LC_ALL=C ps -axo pid=,ppid=,pgid=,stat=,lstart=; fi
+}
+# (`env LC_ALL=C cmd`, not `LC_ALL=C cmd`: after that bash itself sets its locale back, and on macOS a bash built with libintl, as
+# Homebrew's is, can crash there in a subshell when no locale is set in the environment.)
+start_time() { # that of a process started now, to compare with key_of
+  if [ -n "$LINUX" ]; then awk '{ print $22 }' /proc/self/stat; else env LC_ALL=C date +%Y%m%d%H%M%S; fi
+}
+start_key='function key_of(d, t, y) { if (d == "-") return $5; gsub(/:/, "", t); return sprintf("%d%02d%02d%s", y, (index("JanFebMarAprMayJunJulAugSepOctNovDec", $6) + 2) / 3, d, t) }'
+# If this wrapper is process 1 itself (a container without --init), its own subshells have parent 1 as well, so that says
+# nothing; orphans are then found by their marks only.
+orphans() { # PGID SINCE: roots of what is left in the group; the wrappers of other jobs look after themselves
+  procs | awk -v group="$1" -v since="$2" -v self="$$" \
+    -v wrappers=" $$ $(cat "$LOCK_DIR"/.budget/[0-9]* 2>/dev/null | sed -n 's/^PID=//p' | tr '\n' ' ')" "$start_key"'
+    ($2 == 1 && self != 1 || $10 == 1) && $3 == group && $4 !~ /^Z/ && !index(wrappers, " " $1 " ") && key_of($7, $8, $9) + 0 >= since + 0 { print $1 }'
+}
+job_tree() { # PGID pid|pid@start ...: the live ones and all their descendants as pid@start, parents first
+  local skip="$1"; shift # leave out members of process group PGID ("" = nobody)
+  procs | awk -v roots="$*" -v skip="$skip" '
+    $4 !~ /^Z/ { id = $1 "@" $5 "-" $6 "-" $7 "-" $8 "-" $9; name[$1] = id; key[id] = $1; group[$1] = $3; kids[$2] = kids[$2] " " $1 }
+    END {
+      n = split(roots, q, " ")
+      for (i = 1; i <= n; i++) {
+        p = (q[i] ~ /@/) ? key[q[i]] : q[i]
+        if (p == "" || !(p in name) || seen[p]++) continue
+        if (skip == "" || group[p] != skip) print name[p]
+        m = split(kids[p], k, " "); for (j = 1; j <= m; j++) q[++n] = k[j]
+      }
+    }'
+}
+signal_tree() { # SIG pid@start ...
+  local s="$1" t; shift; for t in "$@"; do kill "-$s" "${t%@*}" 2>/dev/null; done; return 0
+}
+
+cmd_run() {
+  local cpu_wait max cores="$CORES" name=build owner="" weight=4 bg=0 budget="$BUDGET" bgcap="$BG_BUDGET" units="" bg_units="" niceness=5
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -n) name="${2:?-n needs a name}"; shift 2 ;;
+      -w) weight="${2:?-w needs a number}"; shift 2 ;;
+      --bg) bg=1; shift ;;
+      --owner) owner="${2:?--owner needs text}"; shift 2 ;;
+      --) shift; break ;;
+      *) echo "heavy-lock: unknown option $1" >&2; exit 2 ;;
+    esac
+  done
+  [ $# -gt 0 ] || { echo "heavy-lock: missing command after --" >&2; exit 2; }
+
+  # Nested under a holder of this name: run directly (no self-deadlock).
+  case " ${HEAVY_LOCK_HELD:-} " in *" $name "*) exec "$@" ;; esac
+
+  # No external command and no subshell from the start of the script up to the traps below: bash drops an INT that comes while
+  # it waits for a child that survives it, and CMD would run. Between two builtins an INT just ends bash.
+  # (Left: bash 3.2 can drop an INT that comes while `trap ... INT` itself runs. CMD then runs; a second INT works.)
+  cpu_wait=300; [ "$bg" = 0 ] || cpu_wait=1200; cpu_wait="${HEAVY_LOCK_CPU_WAIT:-$cpu_wait}"
+  check_numbers HEAVY_LOCK_BUDGET "${budget:-1}" 1 HEAVY_LOCK_BG_BUDGET "${bgcap:-1}" 1 -w "$weight" 1 \
+    HEAVY_LOCK_MEM_MIN "$MEM_MIN" 0 HEAVY_LOCK_MEM_WAIT "$MEM_WAIT" 0 \
+    HEAVY_LOCK_CORES "${CORES:-0}" 0 HEAVY_LOCK_CPU_WAIT "$cpu_wait" 0 HEAVY_LOCK_CPU_WARM "$CPU_WARM" 0 HEAVY_LOCK_CPU_SETTLE "$CPU_SETTLE" 0 \
+    HEAVY_LOCK_KILL_WAIT "${HEAVY_LOCK_KILL_WAIT:-30}" 0
+  directly() { # REASON CMD ARG...: without the queue (HELD as with one: scripts look at it, and a nested run says nothing)
+    [ -n "${HEAVY_LOCK_HELD:-}" ] || echo "[heavy-lock] $1: running the command directly" >&2
+    shift; export HEAVY_LOCK_HELD="${HEAVY_LOCK_HELD:+$HEAVY_LOCK_HELD }$name"; exec "$@"
+  }
+  [ -z "$NO_QUEUE" ] || directly "$NO_QUEUE" "$@"
+  local lock="$LOCK_DIR/$name.lock" info="$LOCK_DIR/$name.lock.info"
+  local helper_pid="" child="" got_sig="" fdir="" tree="" group="" since="" ended="" # ended: CMD is gone, its pid may be someone else's by now
+  local sf="" chan="" line="" word="" step_pid="" got_sigs="" passed=0 checks=0 lost=""
+
+  # No signal may leave this wrapper hanging, at no moment, or make it end while CMD runs. Five rules keep it so:
+  #   1. It waits in one place only, next_line: for the next line of the helper, which sends one at least every second. The FIFO
+  #      is opened for reading and writing at once: that waits for nobody, while an open for reading alone waits for a
+  #      writer, for ever if a signal has ended the helper before it got there, and bash cannot be signalled out of it.
+  #   2. No `wait` for a child that still runs. bash drops the end of a child that comes together with a trapped signal
+  #      (5.2, waitchld in jobs.c): the exit code is gone and the next `wait` never returns.
+  #   3. Nothing is concluded from a command that a signal to the group can have killed, like jobs in a $(...).
+  #   4. A trap only takes note: read -t ends a trap that runs when its time is up. pass_on does the work.
+  #   5. Until CMD runs every external command goes through step (or take, for its output): in the background, then `wait`. bash
+  #      can drop an INT, trap or not, that comes in the instant when a plain command ends, and one that comes when a $(...) has
+  #      closed its output and has not ended yet; tests showed neither in the `wait` builtin (rare losses are left). Rule 2 does no harm there: after a signal
+  #      nothing is waited for any more, this wrapper ends. And bash 5.2 loses any signal that comes just before a $(...): it
+  #      runs the trap while its parser looks for the ")". `...` is free of that, hence those in pass_on and settle.
+  #      (Left, once CMD runs: an INT to this wrapper alone, not to the group, in the instant when one of its own commands ends.
+  #      Those run only after a first signal, which has been noted, or if the helper or the FIFO has failed.)
+  on_sig() { got_sig="$1"; got_sigs="$got_sigs $1"; [ -z "$chan" ] || echo SIG >&7; }
+  take() { # VAR CMD ARG...: VAR = the first line that CMD prints
+    local to="$1"; eval "$to="; shift; step "$@" >"$fdir/out"; IFS= read -r "$to" <"$fdir/out"
+  }
+  step() { # CMD ARG...: run it, and end if a signal comes meanwhile
+    local r; if [ -n "$child" ]; then "$@"; return; fi # (CMD runs: rule 2)
+    "$@" <&0 & step_pid=$!; wait "$step_pid"; r=$?; sig_exit; step_pid=""; return "$r"
+  }
+  quiet() { trap '' INT QUIT TERM HUP; "$@"; } # for step: a command that no signal may leave half done
+  next_line() { # [SECONDS]: sets $line; empty = none for that long (default 3 s), the helper is gone or stuck
+    line=""; IFS= read -r -t "${1:-3}" -u 7 line || [ $? -gt 128 ] || step sleep 0.1 # (the pause: should the FIFO ever fail)
+  }
+  running() { # PID [0]: has this child not ended yet? Checks everything with 0, if the first test fails and every 10 s
+    local p listed="" all="" full; checks=$(((checks + 1) % 40)); full="${2:-$checks}"
+    if kill -0 "$1" 2>/dev/null; then [ "$full" = 0 ] || return 0; fi
+    { jobs -pr; echo all; } 2>/dev/null >"$sf.jobs"
+    [ ! -f "$sf.jobs" ] || while read -r p; do case "$p" in "$1") listed=1 ;; all) all=1 ;; esac; done <"$sf.jobs"
+    [ -n "$listed" ] || [ -z "$all" ] || return 1       # (its pid may be someone else's by now)
+    [ "$full" = 0 ] || [ -z "$all" ] || return 0        # (the kill fails too if CMD is sudo; no "all": the disk is full)
+    step perl -e 'kill 0, $ARGV[0]; exit($!{ESRCH} ? 3 : 0)' "$1"; [ $? = 3 ] || return 0
+    lost="$listed"; return 1 # it is gone and bash does not know: should not happen with rule 2
+  }
+  exit_code() { # PID of a child that has ended: sets $rc; a signal cuts this `wait` short as well, so ask again
+    local seen
+    while :; do seen="$got_sigs"; wait "$1" 2>/dev/null; rc=$?; [ "$seen" != "$got_sigs" ] || return 0; done
+  }
+  # A signal may reach this wrapper alone (kill PID) or the whole process group (Ctrl-C, closed terminal, a harness).
+  # Alone: pass it to CMD and everything below it, parents first, so that no shell goes on to its next step. Group: they
+  # have it already, and a second one would cut their cleanup short; pass it only to those that left the group. The
+  # helper, a member of the group, tells the two apart: it leaves a mark in $sf.got.<SIG> when it is hit.
+  pass_on() { # every signal that has come since the last call
+    local s i marks sent=""; set -- $got_sigs; shift "$passed"; passed=$((passed + $#))
+    for s in "$@"; do
+      case "$sent" in *" $s "*) continue ;; esac; sent="$sent $s "; i=0
+      while [ ! -e "$sf.got.$s" ] && [ "$i" -lt 10 ]; do sleep 0.05; i=$((i+1)); done
+      group=""; i=0
+      if [ -e "$sf.got.$s" ]; then
+        rm -f "$sf.got.$s"
+        while [ -z "$group" ] && [ "$i" -lt 3 ]; do group=`procs | awk -v p="$$" '$1 == p { print $3 }'`; i=$((i+1)); done
+      fi
+      marks=`marked "$sf"`; marks=`job_tree "" ${ended:-$child} $marks $tree`
+      tree="$marks $tree" # (also the old one: the search may have been killed)
+      marks=`job_tree "$group" $tree`; signal_tree "$s" $marks
+    done
+  }
+  settle() { # after a signal and the end of CMD: wait until every process of the job is gone
+    local t0=$SECONDS n=0 sent="" left new seen
+    while :; do
+      pass_on; seen="$got_sigs"
+      new=""; [ $((n % 8)) != 0 ] || new=`marked "$sf"`; new=`job_tree "" $new $tree`
+      left="$new"; [ -z "$group" ] || { left=`orphans "$group" "$since"`; left=`job_tree "" $new $left`; }
+      # a signal that came meanwhile can have killed these commands: look again
+      [ "$seen" = "$got_sigs" ] || [ $((SECONDS - t0)) -ge "${HEAVY_LOCK_KILL_WAIT:-30}" ] || continue
+      tree="$new"
+      if [ -z "$left" ]; then [ $((n % 8)) = 0 ] && return; n=0; continue; fi # gone: look for the marks once more
+      if [ -z "$sent" ] && [ $((SECONDS - t0)) -ge 10 ]; then sent=1; signal_tree TERM $tree; fi # e.g. INT was ignored
+      if [ $((SECONDS - t0)) -ge "${HEAVY_LOCK_KILL_WAIT:-30}" ]; then
+        echo "[heavy-lock] warning: still running after $got_sig, no longer counted in the queue: pid" `printf '%s\n' $left | cut -d@ -f1` >&2; return
+      fi
+      n=$((n+1)); sleep 0.25
+    done
+  }
+  sig_exit() { # exit if a signal has arrived
+    case "$got_sig" in INT) exit 130 ;; TERM) exit 143 ;; HUP) exit 129 ;; QUIT) exit 131 ;; esac
+  }
+  trap 'on_sig INT' INT
+  trap 'on_sig QUIT' QUIT
+  trap 'on_sig TERM' TERM
+  trap 'on_sig HUP' HUP # no effect under nohup, as it should be
+  release() {
+    local t0=$SECONDS i
+    trap '' INT QUIT TERM HUP # it takes a moment, at most 5 s, and a signal to the group must not kill the commands below
+    child="${child:-none}" # (step: no longer in the background)
+    if [ -n "$step_pid" ]; then # a signal cut the `wait` for it short: it may still make a file
+      while kill -0 "$step_pid" 2>/dev/null && [ $((SECONDS - t0)) -lt 5 ]; do sleep 0.02; done
+      if [ -z "$fdir" ] && [ -d "$word" ] && [ -O "$word" ]; then fdir="$word"; fi
+    fi
+    # remove our info first, then drop the lock (so a new holder's info is never deleted by us)
+    if [ -f "$info" ] && [ "$(info_get "$info" PID)" = "$$" ]; then rm -f "$info"; fi; rm -f "$info.$$"
+    if [ -n "$helper_pid" ] && running "$helper_pid" 0; then # (if it died, the pid may be someone else's)
+      kill -USR1 "$helper_pid" 2>/dev/null
+      while [ "$line" != BYE ] && running "$helper_pid" 0; do
+        if [ $((SECONDS - t0)) -ge 5 ]; then kill -KILL "$helper_pid" 2>/dev/null; break; fi # stopped or stuck
+        next_line 1
+      done
+    fi
+    # (again if a process that was just starting has put a file there)
+    if [ -n "$fdir" ]; then for i in 1 2 3 4 5; do rm -rf "$fdir"; [ -e "$fdir" ] || break; sleep 0.05; done; fi
+  }
+  trap release EXIT
+
+  # The helper must be a direct child of this shell (it watches getppid()), so no <(...): bash 3.2 (macOS /bin/bash)
+  # runs that through an extra subshell. The two commands here ignore signals, so that they do not leave half a job.
+  # (no mktemp, which takes a $(...): rule 5. mkdir fails if the name exists, whatever it is)
+  word="${TMPDIR:-/tmp}/heavy-lock.$$.$RANDOM$RANDOM"; step quiet mkdir -m 700 "$word" || exit 2
+  fdir="$word"
+  step quiet mkfifo "$fdir/ch" || exit 2
+  # (a run nested under another name takes no units)
+  if [ -z "${HEAVY_LOCK_HELD:-}" ] && { [ -z "$budget" ] || [ -z "$bgcap" ]; }; then
+    take line perl -e "$LIB"' printf "%d %d\n", limits(@ARGV);' "$budget" "$bgcap" 2>/dev/null; IFS=' ' read -r units bg_units <<<"$line"
+  fi
+  budget="${budget:-${units:-10}}"; bgcap="${bgcap:-${bg_units:-4}}" # (bg_units is this budget's share, or what the environment sets)
+  [ "$weight" -ge 2 ] || cores=0 # no CPU check for a light job; decided before the clamping, which makes 1 of a heavy one too
+  # The --bg share is a part of the budget, so a job as heavy as the budget would wait for the end of every long --bg job.
+  # Hence an ordinary job (up to 6) gets no more than the rest, and the share leaves at least 1 (see also limits).
+  max=$((10#$budget - 1)); [ "$max" -ge 1 ] || max=1; [ "$bgcap" -le "$max" ] || bgcap="$max"
+  if [ "$bg" = 1 ]; then niceness=15; max="$bgcap"
+  elif [ "$weight" -le 6 ]; then max=$((10#$budget - 10#$bgcap)); [ "$max" -ge 1 ] || max=1
+  else max=$((10#$budget)); fi
+  [ "$weight" -le "$max" ] || weight="$max"
+  # Nested under other names: the outer job's units and priority cover this one.
+  if [ -n "${HEAVY_LOCK_HELD:-}" ]; then weight=0; bg=0; niceness=0; fi
+
+  if [ -z "$owner" ]; then
+    owner="${CLAUDE_CODE_SESSION_ID:-}"
+    [ -n "$owner" ] || { take owner tty 2>/dev/null; case "$owner" in /dev/*) ;; *) owner="" ;; esac; }
+    [ -n "$owner" ] || { take owner id -un; owner="$owner-$$"; }
+  fi
+
+  step mkdir -p "$LOCK_DIR" 2>/dev/null # (if that fails, the helper finds out)
+  exec 7<>"$fdir/ch" || exit 2
+  chan=1; sf="$fdir/state"; local cmdtext="$*"
+  perl -e "$LIB$HELPER" "$LOCK_DIR" "$TIMEOUT" "$POLL" "$$" "$sf" "$MEM_MIN" "$MEM_WAIT" "$cores" "$cpu_wait" "$CPU_WARM" "$CPU_SETTLE" JOB "${fdir##*/}" NAME "$name" WEIGHT "$weight" \
+    BG "$bg" BUDGET "$budget" BGCAP "$bgcap" HELD "${HEAVY_LOCK_HELD:-}" OWNER "$owner" PID "$$" DIR "$PWD" CMD "${cmdtext:0:300}" >/dev/null 7>&- &
+  helper_pid=$!   # the background simple command execs perl in the forked child: same pid
+  local state="" announced=0 busy rc alive why warn text
+  announce() { # show a new reason for waiting; also called when no line came, as that can be lost
+    busy=0; [ ! -f "$sf.busy" ] || IFS= read -r busy <"$sf.busy"
+    [ "$busy" != "$announced" ] || return 0
+    take why cat "$sf.why" 2>/dev/null
+    if [ "${why:-name}" = name ]; then
+      step sleep 0.3  # let the holder finish writing its info file
+      take text holder_text "$info"; why="'$name' held by $text"
+    fi
+    echo "[heavy-lock] waiting for $why" >&2; announced="$busy"
+  }
+  while [ -z "$state" ]; do
+    sig_exit; next_line; sig_exit
+    case "$line" in LOCKED|TIMEOUT|NOQUEUE) state="$line"; continue ;; esac
+    alive=1; case "$line" in BYE) alive=0 ;; "") running "$helper_pid" 0 || alive=0 ;; esac
+    # The line may have been lost (see HELPER). Liveness first, then the state file: TIMEOUT is recorded before the exit.
+    word=""; [ ! -f "$sf" ] || IFS= read -r word <"$sf"
+    case "$word:$alive" in
+      TIMEOUT:*|NOQUEUE:*) state="$word" ;;
+      LOCKED:1) state=LOCKED ;;  # a dead helper holds nothing
+      *:0) sig_exit; echo "[heavy-lock] helper failed for $lock" >&2; exit 2 ;;
+      *) announce ;;
+    esac
+  done
+  take why cat "$sf.why" 2>/dev/null; take warn cat "$sf.warn" 2>/dev/null
+  if [ "$state" = NOQUEUE ]; then # the helper has ended or is about to; clean up first, as nothing of this wrapper is left after exec
+    while [ "$line" != BYE ] && running "$helper_pid" 0; do next_line 1; sig_exit; done
+    chan=""; exec 7>&-; step quiet rm -rf "$fdir"
+    trap - EXIT INT QUIT TERM HUP; sig_exit # (a signal from here on finds no trap; one from before ends it now)
+    directly "$why" "$@"
+  fi
+  if [ "$state" = TIMEOUT ]; then
+    case "$why" in
+      deadlock:*) echo "[heavy-lock] $why; giving up on '$name'" >&2; exit 75 ;;
+      name|"") take text holder_text "$info"; why="'$name' held by $text" ;;
+    esac
+    echo "[heavy-lock] timed out after ${TIMEOUT}s waiting for $why" >&2
+    exit 75
+  fi
+  [ -z "$warn" ] || echo "[heavy-lock] warning: $warn" >&2
+  [ "$announced" -gt 0 ] && echo "[heavy-lock] acquired '$name'" >&2
+
+  local tmp="$info.$$"; take text date -u +%Y-%m-%dT%H:%M:%SZ
+  {
+    echo "OWNER=$owner"; echo "PID=$$"; echo "SINCE=$text"
+    echo "WS_DIR=$PWD"; echo "CMD=$*"
+  } >"$tmp" && step mv -f "$tmp" "$info"
+
+  sig_exit
+  export HEAVY_LOCK_HELD="${HEAVY_LOCK_HELD:+$HEAVY_LOCK_HELD }$name"
+  # In the background, so that INT/TERM are handled at once. Bash starts async jobs with SIGINT ignored (inherited by
+  # exec); perl resets it so CMD's own INT trap works. stdin is preserved explicitly (<&0).
+  # The priority is only ever lowered (absolute nice value, not a step); failing to set it is not an error.
+  # CMD also gets the two marks of marked(); without them (no free descriptor) it runs all the same.
+  # Perl then waits for $sf.go. Until it is READY a signal to the group can pass it by unnoticed; one that has come by
+  # then is seen here, and CMD does not start. A later one reaches perl or CMD itself, or is passed on.
+  take since quiet start_time
+  perl -MFcntl -e '$SIG{INT}="DEFAULT"; $SIG{QUIT}="DEFAULT"; my ($n, $d, $up)=(shift, shift, shift); my ($id)=$d =~ /([^\/]*)$/;
+    $ENV{HEAVY_LOCK_JOBS}=($ENV{HEAVY_LOCK_JOBS} // "") . ":$id"; if (open(my $j, ">>", "$d/state.job")) { fcntl($j, F_DUPFD, 100); } eval { setpriority(0,0,$n) if getpriority(0,0) < $n };
+    open(my $r, ">", "$d/state.ready") or exit 1; close $r; open(my $c, ">&=", 7) or exit 1; syswrite($c, "READY\n"); close $c;
+    until (-e "$d/state.go") { exit 1 if getppid() != $up || !-d $d; select(undef, undef, undef, 0.005); }
+    exec @ARGV or die "heavy-lock: cannot exec $ARGV[0]: $!\n"' "$niceness" "$fdir" "$$" "$@" <&0 &
+  word=$!
+  while [ ! -e "$sf.ready" ] && running "$word"; do sig_exit; next_line; done
+  child="$word"; sig_exit # in this order: a signal after the check finds $child
+  : 2>/dev/null >"$sf.go"; [ -e "$sf.go" ] || { echo "heavy-lock: cannot write $sf.go" >&2; exit 2; }
+  while running "$child"; do next_line; pass_on; done
+  rc=127; [ -n "$lost" ] || exit_code "$child"
+  ended=none
+  if [ -n "$got_sig" ]; then settle; [ -z "$lost" ] || sig_exit; fi
+  exit "$rc"
+}
+
+case "${1:-}" in
+  run) shift; cmd_run "$@" ;;
+  status) shift; cmd_status "$@" ;;
+  "") echo "heavy-lock: nothing to do (run|status; --help lists the options)" >&2; exit 2 ;; # not 0: `bash -c heavy-lock run -- CMD` ends here
+  -h|--help) while IFS= read -r line; do case "$line" in "#!"*) ;; "#"*) line="${line#"#"}"; echo "${line# }" ;; *) break ;; esac; done <"$0"; exit 0 ;;
+  *) echo "heavy-lock: unknown command $1 (run|status)" >&2; exit 2 ;;
+esac

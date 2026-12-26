@@ -17,6 +17,13 @@
       "hooks": [
         { "type": "command", "command": "bash \"__KIT_HOME__/hooks/code-detect.sh\" pretool", "timeout": 10 }
       ]
+    },
+    {
+      "matcher": "Bash",
+      "hooks": [
+        { "type": "command", "command": "bash \"__KIT_HOME__/hooks/heavy-guard.sh\"", "timeout": 5 },
+        { "type": "command", "command": "bash \"__KIT_HOME__/hooks/kill-guard.sh\"", "timeout": 5 }
+      ]
     }
   ],
   "PostToolUse": [

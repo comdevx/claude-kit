@@ -1685,7 +1685,7 @@ install_kit_home() {
   printf '%s\n' "$KIT_VERSION" > "$new/VERSION"
   kit_item_sums "$new" > "$new/$SHIPPED"
   printf 'claude-kit home: managed by claude-kit and replaced on every update.\nrun %s\n' "$TS" > "$new/$SENTINEL"
-  chmod +x "$new/bin/claude-kit" "$new/installer/setup-core.sh" "$new"/hooks/*.sh 2>/dev/null
+  chmod +x "$new/bin/claude-kit" "$new/bin/heavy-lock" "$new/installer/setup-core.sh" "$new"/hooks/*.sh 2>/dev/null
   # Stopping anywhere below leaves the record in $KH or in $old, and recover_records finds it there.
   if [ -d "$KH/state" ]; then carry_state "$KH/state" "$new/state" || { rm -rf "$new"; die "cannot carry over $KH/state"; }; fi
   if [ ! -f "$new/state/install.json" ]; then     # from the first moment the new kit home can be uninstalled
@@ -2190,6 +2190,10 @@ do_doctor() {
   if command -v jq >/dev/null 2>&1; then okk "jq $(jq --version 2>/dev/null)"; else prob "jq missing" "$(jq_install_cmd || true)"; say "  (stopping: the remaining checks need jq)"; return 1; fi
   if [ ! -f "$MANIFEST" ]; then prob "no install manifest at $(disp "$MANIFEST")" "run the installer"; return 1; fi
   for f in "$KH"/hooks/*.sh; do [ -f "$f" ] || { prob "kit hooks missing in $(disp "$KH")/hooks" "re-run the installer"; break; }; done
+  if [ ! -f "$KH/bin/heavy-lock" ] || [ ! -x "$KH/bin/heavy-lock" ]; then prob "bin/heavy-lock (the job queue) is missing or not executable" "re-run the installer (claude-kit update)"
+  elif [ "$(kit_os)" = windows ]; then say "  note bin/heavy-lock: no job queue on Windows; heavy-lock runs commands directly, and heavy-guard and kill-guard allow everything"
+  elif ! command -v perl >/dev/null 2>&1; then say "  note perl not found: heavy-lock runs commands without a queue, and heavy-guard and kill-guard allow everything; install perl to use them"
+  else okk "bin/heavy-lock"; fi
   for f in "$KH"/rules/*.md; do
     [ -f "$f" ] || continue
     n=$(char_count "$f")

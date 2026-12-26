@@ -16,6 +16,18 @@
 - Code rules: agents that run database tests at the same time each get their own database container,
   so they cannot use up one server's connections.
 - An update removes the links and unmodified copies of kit items that a release dropped.
+- `bin/heavy-lock` (macOS and Linux): one queue for the heavy jobs of all sessions on a machine. One
+  job at a time per name, all names within a budget from the machine's cores and memory, and a job
+  waits while the CPU or memory is taken. On Windows, without `perl`, or if its queue directory cannot
+  be written, it runs the command directly.
+- Hook `heavy-guard`: denies builds, full test suites and encodes that do not go through `heavy-lock`,
+  and gives the command to run instead. On by default; `HEAVY_GUARD_OFF=1` turns it off, for one
+  command or in the `env` of `settings.json`. An allow rule for a command does not cover its queued
+  form; the README shows the rule to add, and what to do for runs without a user.
+- Hook `kill-guard`: denies stopping processes by a name search (`pkill`, `killall`,
+  `kill $(pgrep ...)`). On by default; `KILL_GUARD_OFF=1` turns it off in the same two ways.
+- Platform rules for macOS and Linux: heavy jobs go through `heavy-lock`, and processes are stopped by
+  PID only. `doctor` checks that `heavy-lock` is there and can run.
 
 ### Changed
 

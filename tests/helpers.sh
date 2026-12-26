@@ -121,3 +121,12 @@ with_timeout() {
   wait "$pid"; WD_RC=$?; WD_OUT=$(cat "$T/wd.out")
   return "$WD_RC"
 }
+
+# slowness [LEAST]: a factor for time limits, 1 to 8: how much slower than a fast laptop this machine starts processes right now; at
+# least LEAST on a CI runner, which can be held up at any moment. KIT_TEST_SLOW=<n> sets it. (Needs perl; 4 without.)
+slowness() {
+  local s="${KIT_TEST_SLOW:-}"
+  [ -n "$s" ] || s=$(LEAST="${1:-1}" perl -e 'use Time::HiRes "time"; my @t; for (1 .. 3) { my $t = time; system("/bin/sh", "-c", "exit 0") for 1 .. 20; push @t, time - $t; }
+    my ($best) = sort { $a <=> $b } @t; my $s = int($best / 0.12 + 0.5); my $least = $ENV{CI} ? $ENV{LEAST} : 1; print $s < $least ? $least : $s > 8 ? 8 : $s' 2>/dev/null)
+  case "$s" in ''|*[!0-9]*|0) s=4 ;; esac; echo "$s"
+}

@@ -63,7 +63,7 @@ else
   done < "$work/files"
 fi
 
-for need in installer/setup-core.sh bin/claude-kit hooks/settings.fragment.json rules/core.md; do
+for need in installer/setup-core.sh bin/claude-kit bin/heavy-lock hooks/settings.fragment.json rules/core.md; do
   [ -f "$stage/$need" ] || die "payload is missing $need"
 done
 printf '%s\n' "$version" > "$stage/VERSION"
@@ -71,7 +71,7 @@ if [ -n "$repo" ]; then
   case "$repo" in */*) ;; *) die "--repo must look like owner/name" ;; esac
   sed "s#^KIT_GITHUB_REPO=.*#KIT_GITHUB_REPO=\"$repo\"#" "$stage/bin/claude-kit" > "$work/ck" && cat "$work/ck" > "$stage/bin/claude-kit"
 fi
-chmod +x "$stage/bin/claude-kit" "$stage/installer/setup-core.sh" "$stage"/hooks/*.sh 2>/dev/null
+chmod +x "$stage/bin/claude-kit" "$stage/bin/heavy-lock" "$stage/installer/setup-core.sh" "$stage"/hooks/*.sh 2>/dev/null
 
 # Payloads: tar.gz for install.sh, zip for install.ps1.
 # No macOS extended attributes / resource forks in the payload (GNU tar on Linux warns about the
