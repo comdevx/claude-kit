@@ -1,10 +1,14 @@
 # Shared by the heavy-lock suites (sourced after helpers.sh, never run). Bash 3.2 compatible.
 # TMP: the temp directory of the suite. HL: the script under test behind a guard that refuses to run it against the live queue,
 # also in subshells and scripts. HL_REAL: the script itself (HEAVY_LOCK_BIN=<path> tests another copy, e.g. an old one for red runs).
-# Most limits here are about time. SLOW stretches all of them, and the jobs that have to be still running when a check looks, by one
-# factor for the whole suite, so that a slow or busy machine changes how long a suite takes and not its result:
-#   nap S      sleep S seconds x SLOW           x N        prints N x SLOW
-#   within A B is A <= B x SLOW?                until_ok S CMD...   poll until CMD succeeds, for at most S x SLOW seconds
+# How the suites deal with time. A test that depends on it is right on a fast machine and red on a busy one, hence:
+#   - wait for the event, not for a while (until_ok); a job that has to be there when a check looks runs until it is told to end ($TILL)
+#   - no check needs two things to happen in a certain time of each other (e.g. a message that comes after three readings, and the end of a
+#     wait of 3 s): one that has to see a state keeps that state until it has seen it
+#   - upper limits are there for hangs only. SLOW stretches all of them:
+#   within A B    is A <= B x SLOW?             until_ok S CMD...   poll until CMD succeeds, for at most S x SLOW seconds
+#   "$TILL" NAME  a program that runs until `end NAME`
+# Nearly all they do is wait, so independent cases run side by side: see side in helpers.sh.
 case "${OSTYPE:-}" in msys*|cygwin*) echo "SKIP $(basename "$0"): heavy-lock has no queue on Windows (what it does there: heavy-windows.test.sh)"; finish; exit $? ;; esac
 if ! command -v perl >/dev/null 2>&1; then echo "SKIP $(basename "$0"): needs perl"; finish; exit $?; fi
 set -uo pipefail
@@ -25,10 +29,8 @@ G
 chmod +x "$HL"
 guard() { GUARD_ONLY=1 "$HL" || { fail "test guard" "suite stopped"; finish; exit 99; }; }; guard
 
-SLOW=$(slowness 4); export SLOW
+SLOW=$(slowness 4); [ $((JOBS / CPUS)) -lt 3 ] || SLOW=$((SLOW * JOBS / CPUS / 2)); export SLOW # (on few cores the cases also slow each other down)
 [ "$SLOW" = 1 ] || echo "# time limits x $SLOW"
-x() { if [ "$SLOW" = 1 ]; then echo "$1"; else awk -v a="$1" -v b="$SLOW" 'BEGIN { print a * b }'; fi; }
-nap() { local i=0; while [ "$i" -lt "$SLOW" ]; do sleep "$1"; i=$((i+1)); done; }
 now() { perl -MTime::HiRes=time -e 'printf "%.3f\n", time'; }
 since() { perl -MTime::HiRes=time -e 'printf "%.1f", time - $ARGV[0]' "$1"; }
 le() { perl -e 'exit($ARGV[0] <= $ARGV[1] ? 0 : 1)' "$1" "$2"; }
@@ -38,8 +40,17 @@ until_ok() { local n=$(( $1 * 20 * SLOW )); shift; while [ "$n" -gt 0 ]; do "$@"
 check() { if [ "$2" = ok ]; then pass "$1"; else fail "$1" "$3"; fi; }   # name, "ok" or anything else, detail
 held() { [ -f "$HEAVY_LOCK_DIR/$1.lock.info" ]; }                       # NAME is running
 queue() { HEAVY_LOCK_CORES=0 "$HL" status --all; }                      # without a measurement of its own
+look() { # status --all with a measurement; again if this machine was too slow for the 3 s that one may take
+  local i o; for i in 1 2 3; do o="$("$HL" status --all 2>&1)"; case "$o" in *"cpu: could not be measured"*) ;; *) break ;; esac; done; printf '%s\n' "$o"
+}
 waiting() { queue | grep -q "^waiting: '$1' "; }                        # NAME is queued
 bg_run() { "$HL" "$@" 2>>"$TMP/err" & LAST=$!; }                        # start in the background, pid in LAST
+
+TILL="$TMP/till"; export TILL; cat >"$TILL" <<'P'
+#!/usr/bin/perl
+for (1 .. 2400 * $ENV{SLOW}) { exit 0 if -e "$ENV{TMP}/end.$ARGV[0]"; select undef, undef, undef, 0.05; } exit 3;
+P
+chmod +x "$TILL"; end() { : >"$TMP/end.$1"; }
 
 # Signals go only to processes that are still ours: a pid whose process has ended may belong to someone else by now.
 stop() { # PID...: end those that are running children of this shell
@@ -57,14 +68,17 @@ mine() { # FILE: print the pid in it if that is still the process that wrote it,
 export -f mine
 trap 'stop_jobs; rm -rf "$T"' EXIT
 
+# What every case of `side` (helpers.sh) gets of its own: $TMP, and in it a queue and a fake machine. $ALONE_END: a command for its end
+alone() { trap "stop_jobs; ${ALONE_END:-:}" EXIT; TMP="$1"; HEAVY_LOCK_DIR="$TMP/locks"; FAKE="$TMP/fake"; LOG="$TMP/log"; export FAKE; : >"$LOG"; : >"$TMP/err"; }
+
 if [ "${1:-}" = machine ]; then
 # The fake machine: $FAKE/busy = busy cores of 12; $FAKE/next = readings to give first, one per line;
 # $FAKE/procs = "PID PARENT CORES NAME [JOB-MARK]"; $FAKE/len = seconds a reading takes;
 # $FAKE/cores = cores it has; $FAKE/mem = % of memory available; $FAKE/ram = bytes of RAM.
 export HEAVY_LOCK_CORES=12 HEAVY_LOCK_CPU_TOOLS="$TMP/tools" FAKE="$TMP/fake"
-queue() { HEAVY_LOCK_CORES=0 HEAVY_LOCK_CPU_TOOLS="$TMP/tools" "$HL" status --all; } # nor with tools that hang
+queue() { HEAVY_LOCK_CORES=0 HEAVY_LOCK_CPU_TOOLS="$TOOLS" "$HL" status --all; } # nor with tools that hang
 measured() { grep -c start "$FAKE/calls"; }
-mkdir -p "$TMP/tools"
+export TOOLS="$TMP/tools"; mkdir -p "$TOOLS"
 printf '#!/bin/sh\nfor n; do case $n in hw.logicalcpu) cat "$FAKE/cores" ;; hw.memsize) cat "$FAKE/ram" 2>/dev/null ;; kern.memorystatus_level) cat "$FAKE/mem" ;; kern.*) echo 1 ;; esac; done\n' >"$TMP/tools/sysctl"
 cat >"$TMP/tools/iostat" <<'P'
 #!/usr/bin/perl

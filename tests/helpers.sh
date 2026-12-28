@@ -31,15 +31,56 @@ mk_kit() {
   rm -rf "$STATE"; mkdir -p "$STATE"
 }
 
-# PATH without jq: symlink every system tool except jq into one dir.
-NOJQ_BIN="$T/nojq-bin"; mkdir -p "$NOJQ_BIN"
-for d in /usr/bin /bin /usr/sbin /sbin; do
-  [ -d "$d" ] || continue
-  for f in "$d"/*; do
-    n="${f##*/}"; [ "$n" = jq ] && continue
-    [ -e "$NOJQ_BIN/$n" ] || ln -s "$f" "$NOJQ_BIN/$n" 2>/dev/null
+# PATHs without some programs.
+#   tools DIR NAME...       sets TOOLS_PATH: a PATH with every program of the system except these (names or patterns; jq means jq.exe too)
+#   only_tools DIR NAME...  sets TOOLS_PATH: a PATH with these programs and no other
+# DIR, a new directory, gets a link to each program. Not in Git Bash: `ln -s` makes a copy there where links are not allowed, and a copied
+# program does not find its libraries. There TOOLS_PATH is the system's own directories if they have none of the programs (so it is with jq), and
+# otherwise DIR gets a script for each program that starts the real one by its absolute path. KIT_TEST_TOOLS=link, real or script chooses.
+# If one of the programs then does not start, or one that must not be there is found, the suite ends at once and says so: it used to go on,
+# and 691 checks failed without the reason (a new Git for Windows, in which the copies no longer started).
+SYSTEM=()
+for d in /usr/bin /bin /usr/sbin /sbin; do [ ! -d "$d" ] || SYSTEM+=("$d"); done
+SYSTEM_PATH="$(IFS=:; echo "${SYSTEM[*]}")"
+case "${OSTYPE:-}" in msys*|cygwin*) TOOLS_BY="${KIT_TEST_TOOLS:-real}" ;; *) TOOLS_BY="${KIT_TEST_TOOLS:-link}" ;; esac
+add_tools() { # DIR FILE...: of two with the same name the first counts, as in a PATH
+  local dir="$1" f n; shift
+  if [ "$TOOLS_BY" = link ]; then ln -s "$@" "$dir/" 2>/dev/null; return 0; fi
+  for f in "$@"; do
+    n="${f##*/}"; n="${n%.exe}"; case "$n" in *.dll) continue ;; esac
+    [ ! -f "$f" ] || [ ! -x "$f" ] || [ -e "$dir/$n" ] || printf '#!/bin/sh\nexec "%s" "$@"\n' "$f" > "$dir/$n"
   done
-done
+  chmod +x "$dir"/*
+}
+tools() {
+  local dir="$1" d n; shift; mkdir "$dir" || exit 2; TOOLS_PATH="$dir"
+  if [ "$TOOLS_BY" = real ]; then
+    TOOLS_PATH="$SYSTEM_PATH"; for d in "${SYSTEM[@]}"; do for n in "$@"; do ! compgen -G "$d/$n" >/dev/null && ! compgen -G "$d/$n.exe" >/dev/null || TOOLS_PATH="$dir"; done; done
+  fi
+  if [ "$TOOLS_PATH" = "$dir" ]; then
+    for d in "${SYSTEM[@]}"; do add_tools "$dir" "$d"/*; done
+    for n in "$@"; do rm -f "$dir"/$n; done # (a pattern: no quotes)
+    tools_start "$SYSTEM_PATH" awk basename bash cat chmod cksum cp cut date dirname env find grep head id ls mkdir mktemp mv readlink rm sed sh sleep sort stat tail tr uname wc
+  fi
+  for n in "$@"; do ! (PATH="$TOOLS_PATH"; unset -f "$n"; command -v "$n") >/dev/null 2>&1 || bad_tools "$n is there"; done
+}
+only_tools() {
+  local dir="$1" n f; shift; mkdir "$dir" || exit 2; TOOLS_PATH="$dir"
+  for n in "$@"; do f="$(type -P "$n")"; case "$f" in /*) add_tools "$dir" "$f" ;; *) bad_tools "$n is no program: $f" ;; esac; done
+  tools_start "$PATH" "$@"
+}
+tools_start() { # PATH NAME...: does each answer like the real one, which is in PATH? (Not every program knows --version, but then it says no.)
+  local n path="$1"; shift
+  for n in "$@"; do
+    [ "$(answer "$path" "$n")" = "$(answer "$TOOLS_PATH" "$n")" ] || bad_tools "$n does not start: $(PATH="$TOOLS_PATH"; "$n" --version 2>&1 </dev/null)"
+  done
+}
+answer() { # PATH NAME: only in a $(...), as it sets PATH. (GNU sed answers with the path that it was called by.)
+  local o w; PATH="$1"; hash -r; o="$("$2" --version 2>/dev/null </dev/null; echo "exit $?")"; w="${o%% *}"; echo "${w##*/}${o#"$w"}"
+}
+bad_tools() { fail "the programs for the tests, in $TOOLS_PATH" "$1"; finish; exit 1; }
+
+tools "$T/nojq-bin" jq; NOJQ_BIN="$TOOLS_PATH"   # a PATH without jq
 
 # Git Bash on Windows runs a native jq.exe: it writes CRLF line ends in text mode, and MSYS rewrites
 # path-like arguments (--arg p /tmp/x reaches it as C:/...). Either would corrupt the tests' own
@@ -101,14 +142,23 @@ mk_projects() {
   mkdir -p "$W/gitnode/pkg/sub"
 }
 
+# kill_tree PID...: ends these processes, which must be children of the shell, and everything below them, and nothing else. Each is stopped as
+# soon as it is seen: then none can start another, or end and leave its pid to a stranger, before all of them are known.
+# (What has lost its parent before is not found.)
+kill_tree() {
+  local all="" now n=0
+  while now="$(tree_of "$@")"; [ "$now" != "$all" ] && [ "$n" -lt 50 ]; do all="$now"; n=$((n + 1)); [ -z "$all" ] || kill -STOP $all 2>/dev/null; done
+  [ -z "$all" ] || kill -KILL $all 2>/dev/null
+}
+tree_of() { # PID...: those that are there, and everything below them. (The ps of Git Bash has no -o, but there is a /proc.)
+  { ps -A -o pid= -o ppid= 2>/dev/null || cat /proc/[0-9]*/stat 2>/dev/null | sed -n 's/^\([0-9]*\) (.*) [A-Za-z] \([0-9]*\) .*/\1 \2/p'; } |
+    awk -v roots="$*" '{ there[$1] = 1; kids[$2] = kids[$2] " " $1 }
+      END { n = split(roots, q, " "); for (i = 1; i <= n; i++) if (q[i] in there && !seen[q[i]]++) { print q[i]; m = split(kids[q[i]], k, " "); for (j = 1; j <= m; j++) q[++n] = k[j] } }'
+}
+
 # with_timeout <seconds> <cmd...>: run cmd in the background with a watchdog (bash 3.2, no `timeout`
 # binary needed). Output -> WD_OUT, status -> WD_RC (124 = killed by the watchdog). A hang fails the
-# calling test instead of hanging the suite; the whole process tree is killed (pgrep -P when present).
-kill_tree() {
-  local c
-  if command -v pgrep >/dev/null 2>&1; then for c in $(pgrep -P "$1" 2>/dev/null); do kill_tree "$c"; done; fi
-  kill -9 "$1" 2>/dev/null
-}
+# calling test instead of hanging the suite; the whole process tree is killed.
 with_timeout() {
   local s="$1" pid n=0 lim; shift
   lim=$((s * 20))
@@ -129,4 +179,41 @@ slowness() {
   [ -n "$s" ] || s=$(LEAST="${1:-1}" perl -e 'use Time::HiRes "time"; my @t; for (1 .. 3) { my $t = time; system("/bin/sh", "-c", "exit 0") for 1 .. 20; push @t, time - $t; }
     my ($best) = sort { $a <=> $b } @t; my $s = int($best / 0.12 + 0.5); my $least = $ENV{CI} ? $ENV{LEAST} : 1; print $s < $least ? $least : $s > 8 ? 8 : $s' 2>/dev/null)
   case "$s" in ''|*[!0-9]*|0) s=4 ;; esac; echo "$s"
+}
+
+# side CASE...: runs these functions (with arguments: "name arg") side by side and then prints what they printed, in the order given. For cases
+# that do not depend on each other: each has a shell of its own, so what it sets is gone after it, and a directory of its own, which the
+# function `alone` of the suite gets as its argument first. KIT_TEST_JOBS=<n>: at most so many at once. KIT_TEST_TIMES=1 shows how long each took.
+# A case that does nothing must not look like one that passes: it fails if there is no such function, if it ends early, if it prints no result
+# (a PASS, FAIL or SKIP line), and if it is not done after KIT_TEST_LIMIT seconds (300, times $SLOW of the suite, or 4 on a CI runner). Then it is
+# ended with everything it has started (kill_tree), and the other cases go on.
+CPUS="$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null)"; case "$CPUS" in ''|*[!0-9]*|0) CPUS=2 ;; esac
+JOBS="${KIT_TEST_JOBS:-$((CPUS < 5 ? CPUS * 2 + 2 : 12))}"
+alone() { :; }
+side() {
+  local _slow="${SLOW:-${CI:+4}}" _limit _dir="$T/side.$RANDOM" _next=1 _live _i _c f p q _why _running _pid _start; _pid=(); _start=(); _why=(); _limit="${KIT_TEST_LIMIT:-$((300 * ${_slow:-1}))}"
+  [ $# -gt 0 ] || fail "side" "no case given"
+  while :; do
+    _running=" $(jobs -pr) "; _running="${_running//$'\n'/ }"; _live=0; _i=0
+    while _i=$((_i + 1)); [ "$_i" -lt "$_next" ]; do
+      case "$_running" in *" ${_pid[_i]:-none} "*) ;; *) _pid[_i]=""; continue ;; esac
+      if [ $((SECONDS - _start[_i])) -lt "$_limit" ]; then _live=$((_live + 1))
+      else kill_tree "${_pid[_i]}"; wait "${_pid[_i]}" 2>/dev/null; _pid[_i]=""; _why[_i]="not done after $_limit s, stopped"; fi
+    done
+    while [ "$_next" -le $# ] && [ "$_live" -lt "$JOBS" ]; do
+      _i=$_next; _next=$((_next + 1)); _c="${!_i}"; mkdir -p "$_dir/$_i"; : >"$_dir/$_i.out"
+      declare -F "${_c%% *}" >/dev/null || { _why[_i]="there is no such case"; continue; }
+      ( SECONDS=0; alone "$_dir/$_i"; $_c; echo "$SECONDS" >"$_dir/$_i.end" ) >"$_dir/$_i.out" 2>&1 & _pid[_i]=$!; _start[_i]=$SECONDS; _live=$((_live + 1))
+    done
+    [ "$_live" -gt 0 ] || break
+    sleep 0.05
+  done
+  [ -n "$(jobs -pr)" ] || wait # (bash forgets the exit codes of the cases)
+  _i=0; for _c in "$@"; do
+    _i=$((_i + 1)); f="$_dir/$_i.out"; cat "$f"; p=$(grep -c '^PASS ' "$f"); q=$(grep -c '^FAIL ' "$f"); PASSES=$((PASSES + p)); FAILS=$((FAILS + q))
+    if [ -n "${_why[_i]:-}" ]; then fail "all of: $_c" "${_why[_i]}"
+    elif [ ! -s "$_dir/$_i.end" ]; then fail "all of: $_c" "the case ended early"
+    elif [ $((p + q)) = 0 ] && ! grep -q '^SKIP ' "$f"; then fail "all of: $_c" "the case printed no result"
+    elif [ -n "${KIT_TEST_TIMES:-}" ]; then echo "# $(cat "$_dir/$_i.end") s: $_c"; fi
+  done; rm -rf "$_dir"
 }

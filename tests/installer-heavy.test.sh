@@ -20,11 +20,15 @@ assert_eq "registered once each, as PreToolUse Bash, in the portable form" \
 # registered <command text> [VAR=val...]: runs every registered PreToolUse hook that matches Bash, as Claude Code does -> RC (2 = denied) ERR
 mkdir -p "$T/proj/.git"
 registered() {
-  local text="$1" c p; shift; RC=0; ERR=""
+  local text="$1" c p t i s; shift; RC=0; ERR=""
   p=$("$REAL_JQ" -nc --arg c "$text" --arg d "$T/proj" '{session_id: "e2e", cwd: $d, hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: {command: $c}}')
   while IFS= read -r c; do
-    printf '%s' "$p" | env -i HOME="$H" PATH="$JQ_PATH" CLAUDE_KIT_STATE="$T/state" ${1+"$@"} "$BASH_BIN" -c "$c" >"$T/ho" 2>"$T/he"
-    case $? in 0) ;; 2) RC=2; ERR="$ERR$(cat "$T/he")" ;; *) RC="failed: $c" ;; esac
+    # (a guard gives up after 2 s and allows the command: once more if this machine was that slow)
+    for i in 1 2 3; do
+      t=$SECONDS; printf '%s' "$p" | env -i HOME="$H" PATH="$JQ_PATH" CLAUDE_KIT_STATE="$T/state" ${1+"$@"} "$BASH_BIN" -c "$c" >"$T/ho" 2>"$T/he"; s=$?
+      [ $((SECONDS - t)) -ge 2 ] || break
+    done
+    case $s in 0) ;; 2) RC=2; ERR="$ERR$(cat "$T/he")" ;; *) RC="failed: $c" ;; esac
   done <<EOT
 $("$REAL_JQ" -r '.hooks.PreToolUse[] | select(.matcher | test("(^|[|])Bash([|]|$)")) | .hooks[].command' "$P/settings.json")
 EOT
@@ -40,12 +44,12 @@ if [ -n "$QUEUE" ]; then
   sug=$(printf '%s\n' "$ERR" | grep -F ' run -n build ' | head -1)
   registered "$sug"; assert_eq "the suggested command is allowed" 0 "$RC"
   mkdir -p "$T/stub"; printf '#!/bin/sh\necho "make $* held=$HEAVY_LOCK_HELD"\nexit 5\n' > "$T/stub/make"; chmod +x "$T/stub/make"
-  out=$(cd "$T/proj" && env -i HOME="$H" PATH="$T/stub:$PATH" TMPDIR="$T/tmp" HEAVY_LOCK_DIR="$T/queue" HEAVY_LOCK_CORES=0 HEAVY_LOCK_MEM_MIN=0 "$BASH_BIN" -c "$sug" 2>&1); rc=$?
+  out=$(cd "$T/proj" && env -i HOME="$H" PATH="$T/stub:$PATH" TMPDIR="$T/tmp" HEAVY_LOCK_DIR="$T/queue" HEAVY_LOCK_CORES=0 HEAVY_LOCK_MEM_MIN=0 "$BASH_BIN" -c "$sug" 2>&1 </dev/null); rc=$?
   assert_eq "the suggested command runs the original one under the queue" "5|make build held=build" "$rc|$out"
   # the same for calls in which the command is not simply the first word; exit code 5 and "held" can only come from the stub under the queue
   for c in 'bash -c make' "sh -c 'make all'" 'env -u HOME bash -c "make all"' 'FOO=1 bash -c make\ all' "PATH=$T/stub:/bin HOME=/x make"; do
     registered "$c"; sug=$(printf '%s\n' "$ERR" | grep -F ' run -n build ' | head -1); registered "$sug"
-    out=$(cd "$T/proj" && env -i HOME="$H" PATH="$T/stub:$PATH" TMPDIR="$T/tmp" HEAVY_LOCK_DIR="$T/queue" HEAVY_LOCK_CORES=0 HEAVY_LOCK_MEM_MIN=0 "$BASH_BIN" -c "$sug" 2>&1); rc=$?
+    out=$(cd "$T/proj" && env -i HOME="$H" PATH="$T/stub:$PATH" TMPDIR="$T/tmp" HEAVY_LOCK_DIR="$T/queue" HEAVY_LOCK_CORES=0 HEAVY_LOCK_MEM_MIN=0 "$BASH_BIN" -c "$sug" 2>&1 </dev/null); rc=$?
     case "$RC|$rc|$out" in "0|5|make"*" held=build") pass "the real heavy-lock runs what is suggested for: $c" ;; *) fail "the real heavy-lock runs what is suggested for: $c" "[$sug] $RC|$rc|$out" ;; esac
   done
   [ -f "$T/queue/build.lock" ] && pass "... with its lock in the queue directory" || fail "... with its lock in the queue directory" "$(ls -A "$T/queue" 2>&1)"
@@ -59,8 +63,8 @@ registered 'make build; pkill x' CLAUDE_KIT_OS=windows; assert_eq "on Windows: a
 run_cli doctor; assert_eq "doctor: passes" 0 "$RC"
 if [ -n "$QUEUE" ]; then
   assert_has "doctor: checks heavy-lock" "$OUT" "ok   bin/heavy-lock"
-  FEW="$T/no-perl"; mkdir -p "$FEW"; for f in "$NOJQ_BIN"/*; do case "${f##*/}" in perl*) ;; *) ln -s "$f" "$FEW/${f##*/}" 2>/dev/null ;; esac; done
-  INST_PATH="$FEW:$T/jq-bin" run_cli doctor; assert_eq "doctor without perl: a note, not a problem" "0|1" "$RC|$(count_of "$OUT" 'note perl not found')"
+  tools "$T/no-perl" jq perl 'perl*'
+  INST_PATH="$TOOLS_PATH:$T/jq-bin" run_cli doctor; assert_eq "doctor without perl: a note, not a problem" "0|1" "$RC|$(count_of "$OUT" 'note perl not found')"
   XENV="CLAUDE_KIT_OS=windows" run_cli doctor; assert_has "doctor on Windows: says that there is no queue" "$OUT" "no job queue on Windows"
   chmod -x "$KH/bin/heavy-lock"; run_cli doctor; assert_eq "doctor: heavy-lock not executable is a problem" "1|1" "$RC|$(count_of "$OUT" 'FAIL bin/heavy-lock')"
 fi

@@ -774,14 +774,18 @@ cmd_run() {
   next_line() { # [SECONDS]: sets $line; empty = none for that long (default 3 s), the helper is gone or stuck
     line=""; IFS= read -r -t "${1:-3}" -u 7 line || [ $? -gt 128 ] || step sleep 0.1 # (the pause: should the FIFO ever fail)
   }
-  running() { # PID [0]: has this child not ended yet? Checks everything with 0, if the first test fails and every 10 s
-    local p listed="" all="" full; checks=$(((checks + 1) % 40)); full="${2:-$checks}"
-    if kill -0 "$1" 2>/dev/null; then [ "$full" = 0 ] || return 0; fi
-    { jobs -pr; echo all; } 2>/dev/null >"$sf.jobs"
+  ask_bash() { # PID: sets $listed if bash counts this child as running, and $all if it could tell (not with a full disk)
+    local p; listed="" all=""; { jobs -pr; echo all; } 2>/dev/null >"$sf.jobs"
     [ ! -f "$sf.jobs" ] || while read -r p; do case "$p" in "$1") listed=1 ;; all) all=1 ;; esac; done <"$sf.jobs"
+  }
+  running() { # PID [0]: has this child not ended yet? Checks everything with 0, if the first test fails and every 10 s
+    local listed all full; checks=$(((checks + 1) % 40)); full="${2:-$checks}"
+    if kill -0 "$1" 2>/dev/null; then [ "$full" = 0 ] || return 0; fi
+    ask_bash "$1"
     [ -n "$listed" ] || [ -z "$all" ] || return 1       # (its pid may be someone else's by now)
     [ "$full" = 0 ] || [ -z "$all" ] || return 0        # (the kill fails too if CMD is sudo; no "all": the disk is full)
     step perl -e 'kill 0, $ARGV[0]; exit($!{ESRCH} ? 3 : 0)' "$1"; [ $? = 3 ] || return 0
+    ask_bash "$1" # again: it may have ended since the first look, and then bash has its exit code
     lost="$listed"; return 1 # it is gone and bash does not know: should not happen with rule 2
   }
   exit_code() { # PID of a child that has ended: sets $rc; a signal cuts this `wait` short as well, so ask again

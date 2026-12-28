@@ -5,8 +5,8 @@
 HL="$REPO/bin/heavy-lock"; export HOME="$HOME_T" HEAVY_LOCK_DIR="$T/locks"
 unset HEAVY_LOCK_HELD HEAVY_LOCK_JOBS HEAVY_LOCK_BUDGET HEAVY_GUARD_OFF KILL_GUARD_OFF
 WIN=""; case "${OSTYPE:-}" in msys*|cygwin*) WIN=1 ;; esac
-BIN="$T/few"; mkdir -p "$BIN"; for p in bash sh cat env dirname sleep mkdir; do ln -s "$(command -v $p)" "$BIN/$p" 2>/dev/null; done   # no perl, no jq
-printf '#!/bin/sh\nfor a in "$@"; do printf "<%%s>" "$a"; done; echo; cat; echo "held=$HEAVY_LOCK_HELD" >&2; exit 7\n' > "$T/cmd"; chmod +x "$T/cmd"
+only_tools "$T/few" bash sh cat env dirname sleep mkdir; BIN="$TOOLS_PATH"   # no perl, no jq
+printf '#!/bin/sh\nfor a in "$@"; do printf "<%%s>" "$a"; done; echo; IFS= read -r l; printf "%%s\\n" "$l"; echo "held=$HEAVY_LOCK_HELD" >&2; exit 7\n' > "$T/cmd"; chmod +x "$T/cmd"
 bash_call() { printf '{"session_id":"s","cwd":"/tmp","tool_name":"Bash","tool_input":{"command":"%s"}}' "$1"; }
 
 # no_queue <name> <reason in the notice> <command prefix...>: everything that holds where there is no queue
@@ -40,17 +40,19 @@ if [ -n "$WIN" ]; then
   echo "SKIP the queue without perl, and guards that deny: not on Windows"
 else
   no_queue "no perl" "no job queue without perl" env PATH="$BIN"
+  # guard <jq|nojq> <name>: run_hook, once more if this machine was so slow that the guard gave up after 2 s and allowed the command
+  guard() { local t i; for i in 1 2 3; do t=$SECONDS; run_hook "$1" "$REPO/hooks/$2.sh"; [ $((SECONDS - t)) -ge 2 ] || break; done; }
   # with perl, and jq or not: the same calls are denied, so what is tested above is not simply a guard that never denies
   if command -v perl >/dev/null 2>&1; then
     for mode in $MODES; do
-      PAYLOAD=$(bash_call 'pkill -f x'); run_hook $mode "$REPO/hooks/kill-guard.sh"
+      PAYLOAD=$(bash_call 'pkill -f x'); guard $mode kill-guard
       assert_eq "[$mode] kill-guard denies pkill -f x" "2||kill-guard:" "$RC|$OUT|${ERR%% *}"
-      PAYLOAD=$(bash_call 'cargo build'); run_hook $mode "$REPO/hooks/heavy-guard.sh"
+      PAYLOAD=$(bash_call 'cargo build'); guard $mode heavy-guard
       assert_eq "[$mode] heavy-guard denies cargo build" "2||heavy-guard:" "$RC|$OUT|${ERR%% *}"
       PAYLOAD=$(bash_call 'ls -la'); for g in heavy-guard kill-guard; do run_hook $mode "$REPO/hooks/$g.sh"; assert_eq "[$mode] $g allows ls" "0||" "$RC|$OUT|$ERR"; done
     done
     # more than one argument of a program may hold on Linux (128 KB): the payload goes through stdin
-    PAYLOAD=$(bash_call "echo $(head -c 150000 /dev/zero | tr '\0' x); pkill x"); run_hook nojq "$REPO/hooks/kill-guard.sh"
+    PAYLOAD=$(bash_call "echo $(head -c 150000 /dev/zero | tr '\0' x); pkill x"); guard nojq kill-guard
     assert_eq "a command of 150 KB is still read" 2 "$RC"
   else echo "SKIP guards that deny: needs perl"; fi
 fi

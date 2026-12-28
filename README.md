@@ -306,6 +306,9 @@ Run the tests with `bash tests/run.sh` (on macOS also `/bin/bash tests/run.sh`, 
 `claude-kit update` knows where the releases are. One test fails the build if any file in the repo
 contains a personal path, an email address, or a private project name, so keep the kit generic.
 
+After a change to `bin/heavy-lock` also run its stress test, which takes some minutes:
+`KIT_TEST_STRESS=5 bash tests/heavy-lock-anytime.test.sh`.
+
 ## Licence
 
 MIT, see [`LICENSE`](LICENSE). Bundled third-party skills keep their own licence, listed in
