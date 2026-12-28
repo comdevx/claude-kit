@@ -62,7 +62,8 @@ wait_again() {
 never_75() {
   fresh 11; export HEAVY_LOCK_CPU_WAIT=300 HEAVY_LOCK_TIMEOUT=$((3 + 2 * SLOW)); t0=$(now); line 0 10 a b c d; join; dt=$(since "$t0")
   check "waiting for CPU never ends in exit 75, also not for jobs behind the first (${dt}s)" "$([ "$CODES" = "0 0 0 0 " ] && [ "$(order)" = "a b c d " ] && le 3 "$dt" && within "$dt" 14 && echo ok)" "$CODES $(order) $(cat "$TMP/err")" # (three jobs run within the timeout of the fourth: that is time in which its units are taken)
-  check "... and each says that it starts on a busy machine" "$([ "$(grep -c 'warning: CPU still busy (11.0 of 12 cores, this job needs 6) after' "$TMP/err")" = 4 ] && echo ok)" "$(cat "$TMP/err")"
+  # (a job whose time is up right after another one started names that job instead)
+  check "... and each says that it starts on a busy machine" "$(w="$(grep 'warning: ' "$TMP/err")"; grep -q 'CPU still busy' <<<"$(head -1 <<<"$w")" && [ "$(grep -c . <<<"$w")" = 4 ] && [ "$(grep -cE "warning: (CPU still busy \(11\.0 of 12 cores, this job needs 6\)|job '[abc]' started on a busy machine less than 4s before) after [0-9]+s; starting anyway" <<<"$w")" = 4 ] && echo ok)" "$(cat "$TMP/err")"
 }
 at_timeout() {
   fresh 11; export HEAVY_LOCK_CPU_WAIT=300; line till 4 a; t0=$(now); HEAVY_LOCK_TIMEOUT=3 "$HL" run -n b -- "$JOB" b "$LOG" 0 2>/dev/null; rc=$?; dt=$(since "$t0"); together a
