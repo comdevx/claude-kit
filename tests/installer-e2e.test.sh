@@ -186,6 +186,25 @@ esac
 mv "$T/tmp" "$T/tmp.away"; run_inst --all --yes; mv "$T/tmp.away" "$T/tmp"
 assert_eq "no temp directory: refused" 1 "$RC"; assert_has "no temp directory: the installer says what to do" "$OUT" "set TMPDIR to another directory"; assert_tree_same "no temp directory: nothing changed" "$before" "$(tree "$H")"
 
+# ---------------------------------------------------------------- output that cannot be written, from the first install to the uninstall (each way for each action: installer-output.test.sh)
+case "${OSTYPE:-}" in msys*|cygwin*) ;; *)
+  new_home "mute home"; P="$H/.claude"; mkdir -p "$P" "$H/.claude-b x" "$T/cwd"; echo '{"theme":"a"}' > "$P/settings.json"; echo mine > "$P/CLAUDE.md"; before=$(tree "$H")
+  mute() { (cd "$T/cwd" && env -i HOME="$H" PATH="$JQ_PATH" TMPDIR="$T/tmp" CLAUDE_KIT_HOME="$KH" CLAUDE_KIT_TTY=none CLAUDE_KIT_RELEASE_URL="$(file_url "$DIST")" "$BASH_BIN" "$@" < /dev/null); echo "$?" > "$T/rc"; }
+  whole() { echo "$(kit_cmd_count "$P/settings.json")|$(kit_cmd_count "$H/.claude-b x/settings.json")|$(find "$H" -type l | grep -c .)|$(find "$H" -type l | while IFS= read -r l; do [ -e "$l" ] || echo "$l"; done)|$(ls -A "$T/cwd")"; }
+  mute "$DIST/install.sh" --profile "$P" --profile "$H/.claude-b x" --yes >&- 2>&-; now=$(whole)
+  assert_eq "install.sh, stdout and stderr closed: exit 0, installed" "0|$KIT_N|$KIT_N|$((KIT_ITEMS * 2))||" "$(cat "$T/rc")|$now"
+  run_cli doctor; assert_eq "... and doctor finds nothing" 0 "$RC"
+  mute "$KH/bin/claude-kit" update 2>&1 | head -n 1 > "$T/got"; assert_eq "claude-kit update, a reader that ends early: exit 0, all is there" "0|$now" "$(cat "$T/rc")|$(whole)"
+  (trap '' PIPE; mute "$KH/bin/claude-kit" update 2>&1) | :; assert_eq "claude-kit update, no reader: exit 0, all is there" "0|$now" "$(cat "$T/rc")|$(whole)"; run_cli doctor; assert_eq "... and doctor finds nothing" 0 "$RC"
+  mute "$KH/bin/claude-kit" custom undo skills/nothing >&- 2>&-; assert_eq "claude-kit custom undo with a wrong name, output closed: not exit 0" 2 "$(cat "$T/rc")"
+  echo "my edit" >> "$KH/skills/fable-judge/SKILL.md"
+  # (a log that cannot grow: the place to write is behind the limit, so nothing is ever written there)
+  { dd if=/dev/null bs=1024 seek=65536 conv=notrunc 2>/dev/null; (ulimit -f 20480; mute "$KH/bin/claude-kit" uninstall --yes 2>&1); } > "$T/log"
+  assert_eq "claude-kit uninstall into a full log: exit 0, the kit home is gone" "0|gone" "$(cat "$T/rc")|$( [ -e "$KH" ] || echo gone)"
+  assert_tree_same "... HOME as before the install (backups aside): no hook, no link, my files" "$before" "$(tree "$H" skip)"
+  assert_eq "... and the edited skill is kept, nothing is left in the current or the temp directory" "1||" "$(cat "$H"/.claude*/.claude-kit-backups/*/skills/fable-judge/SKILL.md | grep -c '^my edit')|$(ls -A "$T/cwd")|$(ls -A "$T/tmp")" ;;
+esac
+
 # ---------------------------------------------------------------- ~/.cursor left alone + CLI link on PATH
 # Cursor support was removed: an existing ~/.cursor is never read or written.
 new_home "cursor home"

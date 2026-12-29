@@ -4,6 +4,13 @@
 # Runs from an extracted payload dir (CLAUDE_KIT_PAYLOAD_DIR, default: the dir above this script).
 # Usage: setup-core.sh --help
 
+# A closed descriptor: the next file or pipe that is opened would get its number, and messages would become data. (stderr first: the others report there)
+UNSEEN=""    # set when a question could not be shown
+( : 3>&2 ) || { exec 2>/dev/null; UNSEEN=1; }
+( : 3>&1 ) 2>/dev/null || exec >/dev/null
+( : 3<&0 ) 2>/dev/null || exec </dev/null
+trap '' XFSZ 2>/dev/null     # a limit on the size of files (ulimit -f): a write then fails like one on a full disk, and is noticed, instead of killing the shell that writes
+
 NL='
 '
 TAB=$(printf '\t')
@@ -22,9 +29,16 @@ END_MARK='<!-- claude-kit:end -->'
 RULE_CAP=9500
 
 # ---------------------------------------------------------------- output helpers
-say() { printf '%s\n' "$*"; }
-warn() { printf 'claude-kit: warning: %s\n' "$*" >&2; }
-die() { printf 'claude-kit: error: %s\n' "$1" >&2; exit "${2:-1}"; }
+# Everything that the user sees goes through out; no other builtin of this shell prints to stdout or stderr. When a builtin cannot write (output closed, a log on
+# a full disk, no reader), bash 3.2 keeps the text and puts it in front of all that the shell writes next, also in $( ), pipes and files: paths and lists would be
+# wrong. The shell in ( ) takes the text with it, and the signal too. So output that cannot be written changes nothing: the run does its work to the end without it,
+# and the exit code says how that went.
+UNSAID=""    # set when something could not be written
+out() { (trap '' PIPE; printf '%s' "$1") 2>/dev/null || { UNSAID=1; return 1; }; }
+err() { out "$1$NL" >&2 || :; }
+say() { go_on; out "$*$NL" || :; }
+warn() { go_on; err "claude-kit: warning: $*"; }
+die() { go_on; err "claude-kit: error: $1"; exit "${2:-1}"; }
 
 # ---------------------------------------------------------------- the temp directory
 # A run works through lists in $WORK, and bash 3.2 also puts every here-document in a file there. When the disk is full, such a list is short or
@@ -32,14 +46,37 @@ die() { printf 'claude-kit: error: %s\n' "$1" >&2; exit "${2:-1}"; }
 # write is checked: to_list, "| save <name>", or "|| no_temp" after a loop in "{ ...; :; }" with a here-document (which then fails only when that is not there).
 STARTED=""   # set once something has been changed
 HALF=""      # a directory that is of no use when the run ends now
-no_temp() { # [reason]: ends the run, also from a subshell
-  printf 'claude-kit: error: cannot write to the temp directory %s%s. Make room there or fix its permissions, or set TMPDIR to another directory. Then run this again. %s\n' \
-    "$(disp "${TMPDIR:-/tmp}")" "${1:+ ($1)}" "${STARTED:-Nothing was changed.}" >&2
-  [ -z "$HALF" ] || rm -rf "$HALF"
-  [ -z "$MAIN_PID" ] || kill -USR1 "$MAIN_PID"
+MAIN_PID=""  # set while $WORK is needed
+TOLD=""      # set once this shell knows that the reason has been said
+# tell [reason]: says why the run ends, once: the first shell that gets here makes $WORK/told out of $WORK/going. 1 when it cannot, so that no other shell knows
+tell() {
+  local gone="" rc=0
+  [ -z "$TOLD" ] || return 0
+  TOLD=1
+  if [ -n "$MAIN_PID" ]; then
+    [ -e "$WORK/going" ] || gone=1
+    mv "$WORK/going" "$WORK/told" 2>/dev/null || { [ -d "$WORK" ] || mkdir -m 700 "$WORK"; mkdir "$WORK/told"; } 2>/dev/null \
+      || { [ ! -e "$WORK/told" ] || return 0; rc=1; }
+  fi
+  if [ -n "$gone" ]; then
+    err "claude-kit: error: the work directory of this run, $(disp "$WORK"), was removed or emptied while it ran. Run this again. ${STARTED:-Nothing was changed.}"
+  else
+    err "claude-kit: error: cannot write to the temp directory $(disp "${TMPDIR:-/tmp}")${1:+ ($1)}. Make room there or fix its permissions, or set TMPDIR to another directory. Then run this again. ${STARTED:-Nothing was changed.}"
+  fi
+  return $rc
+}
+# no_temp [reason]: ends the run, also from a subshell. The signal ends the main shell at once, but it is lost when the parent process ignores USR1: then
+# go_on ends it, before the next change or line of output, because $WORK/going is not there. (Where even that could not be taken away: TERM.)
+no_temp() {
+  local rc=0
+  tell "${1:-}" || rc=1
+  if [ -n "$MAIN_PID" ]; then kill -USR1 "$MAIN_PID"; [ $rc = 0 ] || kill -TERM "$MAIN_PID"; fi
   exit 1
 }
-MAIN_PID=""
+go_on() { [ -z "$MAIN_PID" ] || [ -e "$WORK/going" ] || no_temp; }
+EARLY="It did not finish. So far it only cleaned up after an earlier run or made copies of items that you edited (in .claude-kit-backups)."
+put() { printf '%s\n' "$2" | cat > "$1"; }       # file text. (cat: when printf itself cannot write, bash 3.2 prints the text again with the next message)
+put_more() { printf '%s\n' "$2" | cat >> "$1"; }
 save() { cat > "$WORK/$1" || no_temp; }   # name: stdin as $WORK/<name>
 to_list() { # name command...: the output of the command as $WORK/<name>. Both must succeed
   local n="$1" rc; shift
@@ -256,20 +293,20 @@ setup_tty() {
   elif [ -t 0 ]; then exec 3<&0; TTY_OK=1; fi
 }
 
-# read_answer <prompt> -> ANSWER; returns 1 without a terminal / on EOF
+# read_answer <prompt> -> ANSWER; returns 1 without a terminal / on EOF / when the question cannot be shown ($UNSEEN)
 read_answer() {
   ANSWER=""
   [ "$TTY_OK" = 1 ] || return 1
-  printf '%s ' "$1" >&2
-  IFS= read -r ANSWER <&3 || { printf '\n' >&2; return 1; }
+  [ -z "$UNSEEN" ] && out "$1 " >&2 || { UNSEEN=1; return 1; }
+  IFS= read -r ANSWER <&3 || { err ""; return 1; }
   ANSWER=$(printf '%s' "$ANSWER" | tr -d '\r')
   return 0
 }
 
-# ask <question> <default y|n>: --yes -> yes; no terminal -> no
+# ask <question> <default y|n>: --yes -> yes; no terminal -> no. A question that cannot be shown: no; but once the work has begun it goes on with the default
 ask() {
   if [ "$YES" = 1 ]; then say "$1 yes (--yes)"; return 0; fi
-  read_answer "$1 [$( [ "$2" = y ] && echo Y/n || echo y/N )]" || return 1
+  read_answer "$1 [$( [ "$2" = y ] && echo Y/n || echo y/N )]" || { [ -n "$UNSEEN" ] && [ -n "$STARTED" ] && [ "$2" = y ]; return; }
   case "$ANSWER" in
     "") [ "$2" = y ] ;;
     [Yy]|[Yy][Ee][Ss]) return 0 ;;
@@ -501,11 +538,14 @@ setup_paths() {
   UNFINISHED="$KH/.claude-kit-unfinished"   # there while an install, update or uninstall runs, and after one that stopped
   TS="$(date +%Y%m%d-%H%M%S)-$$"
   WORK=$(mktemp -d "${TMPDIR:-/tmp}/claude-kit-work.XXXXXX" 2>&1) || no_temp "${WORK##*: }"
+  : > "$WORK/going" || no_temp
   MAIN_PID=$$
-  trap 'trap "" USR1; exit 1' USR1     # (no_temp)
+  trap 'trap "" USR1; TOLD=1; exit 1' USR1     # (no_temp)
   trap on_exit EXIT
-  trap 'warn "interrupted"; exit 130' INT
-  trap 'warn "terminated"; exit 143' TERM
+  # (not with warn: bash 3.2 runs a trap again for each command in it when that sends a signal, as go_on can)
+  trap 'err "claude-kit: warning: interrupted"; exit 130' INT
+  trap 'TOLD=1; err "claude-kit: warning: terminated"; exit 143' TERM
+  trap : PIPE     # (a message of bash itself that nobody reads must not end the run half-way. Programs that it starts are not affected)
   if real_windows; then export MSYS="${MSYS:+$MSYS }winsymlinks:nativestrict"; fi
   KIT_VERSION="${CLAUDE_KIT_VERSION:-$(cat "$PAYLOAD/VERSION" 2>/dev/null || echo unknown)}"
   [ "$NO_CLI" = 1 ] || NO_CLI=""
@@ -657,7 +697,7 @@ print_profiles() {
   { while IFS= read -r p; do
     [ -n "$p" ] || continue
     i=$((i + 1))
-    printf '  %d) %s%s\n' "$i" "$(disp "$p")" "$(share_text "$p")"
+    say "  $i) $(disp "$p")$(share_text "$p")"
   done; :; } <<EOF || no_temp
 $PROFILES
 EOF
@@ -790,7 +830,7 @@ merge_leftovers() {
     if [ -f "$MANIFEST" ]; then
       while IFS= read -r line; do
         b=$(printf '%s' "$line" | jq -r '.backup // ""')
-        if [ -n "$b" ] && on_disk "$b"; then printf '%s\n' "$line" >> "$WORK/leftover.jsonl" || no_temp; fi
+        if [ -n "$b" ] && on_disk "$b"; then put_more "$WORK/leftover.jsonl" "$line" || no_temp; fi
       done < "$WORK/leftover.created"
     else
       cat "$WORK/leftover.created" >> "$WORK/leftover.jsonl" || no_temp
@@ -813,8 +853,8 @@ run_record() {
 # one that was there.) 1 when it cannot; $WHY then says why.
 WHY=""
 mark_unfinished() {
-  local f="${2:-$KH}/${UNFINISHED##*/}" t
-  t="${f%/*}/.claude-kit.tmp.$$"
+  local f="${2:-$KH}/${UNFINISHED##*/}" t; go_on
+  t="${f%/*}/.claude-kit.tmp.$$"; TMPF="$t"
   WHY=$( { (echo "$1") > "$t" && mv -f "$t" "$f"; } 2>&1 ) && return 0     # (a subshell: when its echo fails, bash 3.2 prints the text with the next message)
   rm -f "$t" 2>/dev/null
   WHY="cannot write $(disp "$f") (${WHY##*: }). Make room on the disk or fix the permissions of the kit home"; return 1
@@ -835,7 +875,7 @@ EOF
 }
 jrec() { # one JSON object line
   [ -n "$JOURNAL" ] && [ "$DRY" != 1 ] || return 0
-  printf '%s\n' "$1" >> "$JOURNAL" || die "cannot write the journal $JOURNAL"
+  go_on; put_more "$JOURNAL" "$1" || die "cannot write the journal $JOURNAL${STARTED:+. $STARTED}"
 }
 rec_created() { # type path target backup [hash]
   jrec "$(jq -cn --arg t "$1" --arg p "$2" --arg g "$3" --arg b "$4" --arg h "${5:-}" \
@@ -916,10 +956,10 @@ copy_hash() {
 # backup, so the user's original is never forgotten. Folding the same journal twice changes nothing.
 fold_state() {
   local j="$1/journal.jsonl" m="$1/install.json"
-  [ -f "$j" ] || return 0
+  go_on; [ -f "$j" ] || return 0
   # A run that finishes has $UNFINISHED until its journal is folded. 0.2.0 and older had only the journal: what it shows must not end with it.
   if [ ! -f "${1%/*}/${UNFINISHED##*/}" ] && grep -q '"rec":"run"' "$j"; then mark_unfinished install "${1%/*}" || { warn "$WHY; $j is kept for the next run"; return 1; }; fi
-  { if [ -f "$m" ] && jq -e . "$m" >/dev/null 2>&1; then cp "$m" "$WORK/old.json"; else echo '{}' > "$WORK/old.json"; fi; } || { warn "cannot copy $m to $WORK; $j is kept for the next run"; return 1; }
+  { if [ -f "$m" ] && jq -e . "$m" >/dev/null 2>&1; then cp "$m" "$WORK/old.json"; else put "$WORK/old.json" '{}'; fi; } || { warn "cannot copy $m to $WORK; $j is kept for the next run"; return 1; }
   jq -nR --slurpfile old "$WORK/old.json" --arg now "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '
     def uniq: reduce .[] as $x ([]; if index([$x]) then . else . + [$x] end);
     def first_per_path: reduce .[] as $x ([]; if any(.[]; .path == $x.path) then . else . + [$x] end);
@@ -1100,15 +1140,16 @@ $(jq -r '.profiles[]?' "$MANIFEST" 2>/dev/null)
 EOF
   return 1
 }
-kit_left() { # 0 when a link, a copy, a block or a hook of the kit is still there
+LEFT=""
+kit_left() { # 0 when a link, a copy, a block or a hook of the kit is still there; $LEFT says which
   local t p h
-  { while IFS="$US" read -r t p h; do case "$t" in link) kit_item_owned "$p" && return 0 ;; copy) [ -e "$p" ] && [ "$(copy_hash "$p")" = "$h" ] && return 0 ;; esac; done; :; } <<EOF || no_temp
+  { while IFS="$US" read -r t p h; do LEFT="the kit's $t $(disp "$p")"; case "$t" in link) kit_item_owned "$p" && return 0 ;; copy) [ -e "$p" ] && [ "$(copy_hash "$p")" = "$h" ] && return 0 ;; esac; done; :; } <<EOF || no_temp
 $(jq -r '(.created // [])[] | objects | select(.path | type == "string") | [.type, .path, (.hash // "")] | join("\u001f")' "$MANIFEST" 2>/dev/null)
 EOF
   { while IFS= read -r p; do
     [ -n "$p" ] || continue
-    [ "$(block_state "$p/CLAUDE.md")" = none ] || return 0
-    hook_states "$p/settings.json" | grep -qv ' missing$' && return 0
+    LEFT="the claude-kit block in $(disp "$p/CLAUDE.md")"; [ "$(block_state "$p/CLAUDE.md")" = none ] || return 0
+    LEFT="a claude-kit hook in $(disp "$p/settings.json")"; hook_states "$p/settings.json" | grep -qv ' missing$' && return 0
   done; :; } <<EOF || no_temp
 $(jq -r '.profiles[]?' "$MANIFEST" 2>/dev/null)
 EOF
@@ -1160,8 +1201,17 @@ on_primary() { printf '%s' "in Shared mode the next update replaces it by a link
 # left_alone <item> <file>: 0 when it is recorded and really not as the kit installs it
 left_alone() { is_custom "$1" "$2" && case "$(item_state "$1" "$2")" in missing|changed) return 0 ;; *) return 1 ;; esac; }
 
+TMPF=""      # the temporary file next to the file that is being written
 on_exit() {
   local rc=$?
+  trap '' INT TERM HUP USR1     # (a second signal must not cut this short)
+  [ -z "$TMPF" ] || rm -f "$TMPF"
+  if [ -n "$MAIN_PID" ] && [ ! -e "$WORK/going" ]; then
+    tell; [ "$rc" != 0 ] || rc=1
+    [ -z "$HALF" ] || rm -rf "$HALF"
+    [ "$ACTION" != custom ] || JOURNAL=""     # (it stays for the same command, which then does all of it again)
+  fi
+  MAIN_PID=""      # (nothing may cut this short)
   if [ -n "$JOURNAL" ] && [ -f "$JOURNAL" ]; then fold_state "$KH/state"; fi
   rm -rf "$WORK"
   exit "$rc"
@@ -1191,9 +1241,9 @@ clean_tmp() {
 
 # write_atomic <dst> <src>: temp file in the same dir, then rename (keeps the dst's mode)
 write_atomic() {
-  local dst="$1" src="$2" tmp
-  local ro=0
-  tmp="$(dirname "$dst")/.claude-kit.tmp.$$"
+  local dst="$1" src="$2" tmp ro=0
+  go_on
+  tmp="$(dirname "$dst")/.claude-kit.tmp.$$"; TMPF="$tmp"
   if [ -f "$dst" ]; then
     cp -p "$dst" "$tmp" || { rm -f "$tmp"; return 1; }
     [ -w "$dst" ] || { ro=1; chmod u+w "$tmp"; }
@@ -1244,7 +1294,7 @@ block_own() { # file -> what the user wrote between the markers; the kit's impor
   local l
   : > "$WORK/kit.imports" || no_temp
   { while IFS= read -r l; do
-    if kit_import "$l"; then printf '%s\n' "$l" >> "$WORK/kit.imports" || no_temp; else case "$l" in *[![:space:]]*) printf '%s\n' "$l" ;; esac; fi
+    if kit_import "$l"; then put_more "$WORK/kit.imports" "$l" || no_temp; else case "$l" in *[![:space:]]*) printf '%s\n' "$l" ;; esac; fi
   done; :; } <<EOF || no_temp
 $(block_inner "$1")
 EOF
@@ -1598,14 +1648,15 @@ EOF
 # manifest entry is dropped in every case (also when the path is already gone).
 prune_kit_items() {
   local dir="$1" kind="$2" m t p h name
-  { while IFS= read -r m; do
+  { { while IFS= read -r m; do
     [ -n "$m" ] || continue
     jq -r --arg d "$dir" '(.created // [])[] | select((.type == "link" or .type == "copy") and (.path | type) == "string")
       | select(.path | startswith($d + "/")) | select((.path | ltrimstr($d + "/")) | (contains("/") or contains("\n")) | not)
       | [.type, .path, (.hash // "")] | join("\u001f")' "$m" 2>/dev/null
-  done; :; } <<EOF | save prune.tsv
+  done; :; } <<EOF || no_temp
 $(known_manifests)
 EOF
+  } | save prune.tsv
   while IFS="$US" read -r t p h; do
     [ -n "$p" ] || continue
     name=${p#"$dir"/}
@@ -1942,7 +1993,7 @@ leftover_dirs() {
 drop_leftover() {
   stale_pid "$1" || return 0            # another installer is still working on it
   case "$1" in "$KH".old.*) save_edited_items "$1" "$2" ;; esac   # no link ever pointed into a .new one
-  act "remove the leftover kit home $(disp "$1") of an interrupted run" && remove_kit_home "$1"
+  act "remove the leftover kit home $(disp "$1") of an interrupted run" && STARTED="${STARTED:-$EARLY}" && remove_kit_home "$1"
 }
 
 # recover_records <payload or empty> [force]: an interrupted run can leave its record in a journal that was
@@ -1998,6 +2049,7 @@ restore_leftover_kit_home() {
     return 0
   fi
   act "restore the previous kit home from $(disp "$found")" || return 0
+  STARTED="${STARTED:-$EARLY}"
   if is_kit_home "$KH"; then
     # stopped before the renames: the kit home itself is whole, only its record was moved
     if [ -d "$KH/state" ]; then write_atomic "$MANIFEST" "$found/state/install.json"; else mv "$found/state" "$KH/state"; fi \
@@ -2057,16 +2109,33 @@ save_edited_items() {
     while on_disk "$b"; do b="$p/$TS/$it.$n"; n=$((n + 1)); done
     if act "keep your edited $it as $(disp "$b") (you changed the kit's file through its link; to go on using yours, save it under a name of your own)"; then
       mkdir -p "$(dirname "$b")" && cp -Rp "$1/$it" "$b" || die "cannot keep your edited $it as $b. The kit home was not replaced."
-      SAVED=$(add_line "$SAVED" "$b")
+      SAVED=$(add_line "$SAVED" "$b"); STARTED="${STARTED:-$EARLY}"
     fi
   done < "$WORK/edited.txt"
+  [ "$DRY" = 1 ] || edits_kept "$1" "$2" || die "your edited $LEFT is not in any .claude-kit-backups, although it should have been copied there. The kit home was not replaced or removed. Run this again."
+}
+# edits_kept <kit home> <payload or empty>: 0 when each edited item is really in a profile's backups, whatever the lists of this run say; else $LEFT is one that is not
+edits_kept() {
+  local it h d f
+  { while IFS= read -r it; do
+    [ -n "$it" ] && [ -e "$1/$it" ] || continue
+    h=$(copy_hash "$1/$it"); [ -n "$2" ] && [ "$(copy_hash "$2/$it")" = "$h" ] && continue
+    { while IFS= read -r d; do
+      for f in "$d/.claude-kit-backups"/*/"$it" "$d/.claude-kit-backups"/*/"$it".[0-9]*; do [ -e "$f" ] && [ "$(copy_hash "$f")" = "$h" ] && continue 3; done
+    done; :; } <<EOF || no_temp
+$(known_manifests | while IFS= read -r m; do jq -r '.profiles[]? | strings' "$m" 2>/dev/null; done; printf '%s\n' "${SELECTED:-}" "$(dirname "$KH")")
+EOF
+    LEFT="$it"; return 1
+  done; :; } <<EOF || no_temp
+$(edited_items "$1")
+EOF
 }
 
 # carry_state <from> <to>: a copy, so that at every moment one kit home holds the whole record. Hooks of a
 # running session may add or remove session files meanwhile; only the record itself must be complete.
-carry_state() {
-  mkdir -p "$2" || return 1
-  cp -Rp "$1/." "$2/" 2>/dev/null
+carry_state() { # 1 when it cannot; $WHY then says why
+  WHY=$(mkdir -p "$2" 2>&1) || { WHY="${WHY##*: }"; return 1; }
+  WHY=$(cp -Rp "$1/." "$2/" 2>&1 | awk '/install\.json/ { w = $0 } { l = $0 } END { print (w != "" ? w : l) }'); WHY="${WHY##*: }"
   [ ! -f "$1/install.json" ] || cmp -s "$1/install.json" "$2/install.json"
 }
 
@@ -2079,20 +2148,20 @@ install_kit_home() {
   mkdir -p "$(dirname "$KH")" || die "cannot create $(dirname "$KH")"
   new="$KH.new.$$"; old="$KH.old.$$"; HALF="$new"
   rm -rf "$new"; mkdir -p "$new" || die "cannot create $new"
-  printf 'claude-kit home: incomplete copy\n' > "$new/$SENTINEL" \
+  put "$new/$SENTINEL" "claude-kit home: incomplete copy" \
     && cp -R "$PAYLOAD/." "$new/" && rm -rf "$new/state" \
-    && printf '%s\n' "$KIT_VERSION" > "$new/VERSION" \
-    && echo install > "$new/${UNFINISHED##*/}" \
+    && put "$new/VERSION" "$KIT_VERSION" \
+    && put "$new/${UNFINISHED##*/}" install \
     && kit_item_sums "$new" > "$new/$SHIPPED" \
-    && printf 'claude-kit home: managed by claude-kit and replaced on every update.\nrun %s\n' "$TS" > "$new/$SENTINEL" \
+    && put "$new/$SENTINEL" "claude-kit home: managed by claude-kit and replaced on every update.${NL}run $TS" \
     || { rm -rf "$new"; die "cannot copy the kit into $new"; }     # (the sentinel first: a copy that stops half-way can be recognised)
   chmod +x "$new/bin/claude-kit" "$new/bin/heavy-lock" "$new/installer/setup-core.sh" "$new"/hooks/*.sh 2>/dev/null
   # Stopping anywhere below leaves the record in $KH or in $old, and recover_records finds it there.
-  if [ -d "$KH/state" ]; then carry_state "$KH/state" "$new/state" || { rm -rf "$new"; die "cannot carry over $KH/state"; }; fi
+  if [ -d "$KH/state" ]; then carry_state "$KH/state" "$new/state" || { rm -rf "$new"; die "cannot copy the install record $(disp "$KH/state") to the new kit home (${WHY:-the copy is not the same}). Make room on the disk or fix the permissions, then run this again. The kit home was not replaced."; }; fi
   if [ ! -f "$new/state/install.json" ]; then     # from the first moment the new kit home can be uninstalled
     mkdir -p "$new/state" && merge_leftovers "$new/state/journal.jsonl" && run_record >> "$new/state/journal.jsonl" || { rm -rf "$new"; die "cannot write $new/state"; }
   fi
-  HALF=""; STARTED="It did not finish. What was done is recorded."
+  go_on; HALF=""; STARTED="It did not finish. What was done is recorded."
   if [ -e "$KH" ]; then mv "$KH" "$old" || { rm -rf "$new"; die "cannot replace $KH"; }; fi
   mv "$new" "$KH" || { [ -e "$old" ] && [ ! -e "$KH" ] && mv "$old" "$KH"; rm -rf "$new"; die "cannot move the new kit into $KH"; }
   # Another process may have re-created $KH between the two renames; then mv nested the new kit inside it.
@@ -2270,6 +2339,7 @@ EOF
     say ""; say "Dry run: nothing was changed."; return 0
   fi
   fold_state "$KH/state" || die "the install finished but the manifest could not be written; the journal $(disp "$JOURNAL") keeps the record"
+  go_on; MAIN_PID=""      # (all is done: the rest does not need $WORK)
   JOURNAL=""; rm -f "$UNFINISHED"
   say ""
   say "Done. claude-kit $KIT_VERSION is installed ($MODE mode, $n profile(s)). Start a new Claude Code session to load it."
@@ -2305,7 +2375,7 @@ EOF
     has_dot_segment "$p" && { say "  SKIP recorded profile $(vis "$p"): contains . or .. segments"; continue; }
     r=$(realpath_of "$p")
     bad_root "$r" && { say "  SKIP recorded profile $(disp "$p"): it is /, HOME or contains HOME, so it is never treated as a profile"; continue; }
-    printf '%s\n' "$p" >> "$WORK/profiles.ok" || no_temp
+    put_more "$WORK/profiles.ok" "$p" || no_temp
     ALLOWED=$(add_line "$ALLOWED" "$r")
     for d in "$(dirname "$(realpath_of "$p/CLAUDE.md")")" "$(dirname "$(realpath_of "$p/settings.json")")"; do
       bad_root "$d" || ALLOWED=$(add_line "$ALLOWED" "$d")
@@ -2459,10 +2529,32 @@ kit_home_emptied() { # 0 when an uninstall removed everything but the marker (an
   [ -f "$KH/$SENTINEL" ] && [ ! -f "$MANIFEST" ] && [ ! -f "$KH/state/journal.jsonl" ] \
     && [ -z "$(ls -A "$KH" | grep -vxF -e "$SENTINEL" -e state -e "${UNFINISHED##*/}")" ]
 }
+# not_undone: 0 when something that must be gone or put back before the kit home goes is not; $LEFT says what. This looks at the disk and reads the record again,
+# so that a list of this run that is wrong or short cannot hide it
+not_undone() {
+  local t p g b
+  LEFT="the install record $(disp "$MANIFEST") cannot be read"; json_object "$MANIFEST" || return 0
+  kit_left && { LEFT="$LEFT is still there"; return 0; }
+  { while IFS= read -r p; do     # (kit_left cannot read such a file)
+    [ -f "$p/settings.json" ] && ! jq -e . "$p/settings.json" >/dev/null 2>&1 || continue
+    LEFT="$(disp "$p/settings.json") still names claude-kit hooks, and it is not valid JSON"
+    jq -Rse --argjson m "$(settings_marks)" '. as $s | any($m[]; . as $x | $s | contains($x))' "$p/settings.json" >/dev/null 2>&1 && return 0
+  done; :; } <<EOF || no_temp
+$(jq -r '.profiles[]? | strings' "$MANIFEST")
+EOF
+  { while IFS="$US" read -r t p g b; do
+    LEFT="the shared $(disp "$p") is still there"; is_share_item "$t" "$p" "$g" && return 0
+    LEFT="your original $(disp "$p") is still at $(disp "$b")"; [ "$YES" = 1 ] && [ -n "$b" ] && on_disk "$b" && ! on_disk "$p" && return 0
+  done; :; } <<EOF || no_temp
+$(jq -r '(.created // [])[] | objects | select(.path | type == "string") | [.type, .path, (.target // ""), (.backup // "")] | join("\u001f")' "$MANIFEST")
+EOF
+  edits_kept "$KH" "" && return 1
+  LEFT="your edited $LEFT is not in any .claude-kit-backups"
+}
 do_uninstall() {
   ensure_jq
   if kit_home_emptied; then   # an uninstall stopped at its very last step
-    act "remove the emptied kit home $(disp "$KH")" && remove_kit_home "$KH"
+    act "remove the emptied kit home $(disp "$KH")" && MAIN_PID="" && remove_kit_home "$KH"
     say "claude-kit was already uninstalled."; return 0
   fi
   require_customs
@@ -2555,13 +2647,14 @@ EOF
   done < "$WORK/dirs.txt"
   # originals set aside by an earlier run that were not the ones to restore
   while IFS= read -r p; do on_disk "$p" && say "  kept $(disp "$p"): an earlier original of yours"; done < "$WORK/kept.txt"
+  if [ "$DRY" != 1 ] && [ "$UNDONE" = 0 ] && not_undone; then undo_failed "$LEFT"; fi
   if [ "$UNDONE" = 1 ]; then
     die "not everything could be undone (see the warnings above). The kit home $(disp "$KH") and its install record stay: fix the cause and run the uninstall again."
   fi
   # 5. the kit home itself, last - only a directory the kit created, never HOME or above it
   case "$HOME_REAL/" in "$(realpath_of "$KH")/"*) die "refusing to remove $(disp "$KH"): it is HOME or contains it" ;; esac
   if is_kit_home "$KH"; then
-    if act "remove the kit home $(disp "$KH")"; then remove_kit_home "$KH" || die "cannot remove $(disp "$KH") completely. Fix its permissions and finish it: $(finish_command)."; fi
+    if act "remove the kit home $(disp "$KH")"; then MAIN_PID=""; remove_kit_home "$KH" || die "cannot remove $(disp "$KH") completely. Fix its permissions and finish it: $(finish_command)."; fi
   else
     say "  kept $(disp "$KH"): no $SENTINEL marker, so it was not created by claude-kit"
   fi
@@ -2801,7 +2894,7 @@ EOF
   return 1
 }
 do_custom() {
-  local p f i raw st plan="" used profiles="" want="" there seen known shared recorded n=0
+  local p f i raw st plan="" used profiles="" want="" there seen known shared recorded n=0 did=""
   ensure_jq
   if [ ! -f "$MANIFEST" ]; then
     if half_there; then die "the last install, update or uninstall did not finish. Finish it first: $(finish_command). Nothing was changed."; fi
@@ -2895,7 +2988,7 @@ EOF
   if [ "$DRY" != 1 ]; then
     JOURNAL="$KH/state/journal.jsonl"
     # on a full disk an earlier run can have left half a line: the next record must not become a part of it
-    if [ -s "$JOURNAL" ] && ! ends_with_newline "$JOURNAL"; then echo >> "$JOURNAL" || die "cannot write the journal $JOURNAL"; fi
+    if [ -s "$JOURNAL" ] && ! ends_with_newline "$JOURNAL"; then put_more "$JOURNAL" "" || die "cannot write the journal $JOURNAL"; fi
   fi
   { while IFS="$US" read -r i f; do
     [ -n "$i" ] || continue
@@ -2905,12 +2998,20 @@ EOF
       st=$(item_state "$i" "$f")
       act "record $i ($(disp "$f")): $( [ "$st" = missing ] && echo 'left out' || echo changed) on purpose" && rec_custom custom "$i" "$f"
     fi
-    n=$((n + 1)); [ "$DRY" = 1 ] || STARTED="It did not finish. What was done is recorded."
+    n=$((n + 1)); did="${did:+$did, }$i ($(disp "$f"))"
+    [ "$DRY" = 1 ] || STARTED="It did not finish. Recorded: $did. Any others are left to do."
   done; :; } <<EOF || no_temp
 $plan
 EOF
-  if [ "$DRY" != 1 ] && [ "$n" -gt 0 ]; then fold_state "$KH/state" || die "cannot write $(disp "$MANIFEST")"; fi
-  JOURNAL=""
+  if [ "$DRY" != 1 ] && [ "$n" -gt 0 ] && ! fold_state "$KH/state"; then
+    if fold_state "$KH/state"; then say "  $(disp "$MANIFEST") could be written now. Nothing is left to do."
+    else
+      JOURNAL=""     # (on_exit does not try again: what is said here stays true)
+      die "recorded, but only in $(disp "$KH/state/journal.jsonl"): $did. $(disp "$MANIFEST") cannot be written (the reason is above), so claude-kit custom and doctor do not know it yet. Left to do: make room on the disk or fix the permissions, then run the same command again."
+    fi
+  fi
+  [ "$n" -gt 0 ] || go_on
+  JOURNAL=""; MAIN_PID=""
   if [ "$ALL" = 1 ]; then
     [ "$n" -gt 0 ] || say "doctor finds nothing that can be recorded."
     [ -z "$NOT_RECORDED" ] || say "$NOT_RECORDED"
@@ -2924,7 +3025,7 @@ do_list() {
   detect_profiles
   { while IFS= read -r p; do
     [ -n "$p" ] || continue
-    printf '%s\t%s\n' "$p" "$(disp "$p")$(share_text "$p")"
+    say "$p$TAB$(disp "$p")$(share_text "$p")"
   done; :; } <<EOF || no_temp
 $PROFILES
 EOF
@@ -2945,5 +3046,12 @@ main() {
     doctor) do_doctor ;;
     custom) do_custom ;;
   esac
+  local rc=$?
+  [ -n "$UNSAID" ] || return $rc
+  case "$ACTION/$DRY/${CUSTOM_OP:-}" in
+    list/*|status/*|doctor/*|*/1/*|custom/*/list) err "claude-kit: error: a part of the output could not be written."; [ $rc != 0 ] || rc=1 ;;     # (there is nothing but the output)
+    *) [ $rc != 0 ] || err "claude-kit: warning: a part of the output could not be written. The work was done all the same." ;;
+  esac
+  return $rc
 }
 main "$@"

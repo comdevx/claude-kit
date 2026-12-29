@@ -13,7 +13,11 @@ KIT_VERSION="__KIT_VERSION__"
 KIT_PAYLOAD_SHA256="__PAYLOAD_SHA256__"
 KIT_MARKER="__CLAUDE_KIT_PAYLOAD_BELOW__"
 
-kit_die() { printf 'claude-kit: error: %s\n' "$*" >&2; exit "${KIT_RC:-1}"; }
+# Output that cannot be written must not change anything: a closed descriptor becomes /dev/null, and a message is printed by a shell of its own (see setup-core.sh)
+( : 3>&2 ) || exec 2>/dev/null
+( : 3>&1 ) 2>/dev/null || exec >/dev/null
+( : 3<&0 ) 2>/dev/null || exec </dev/null
+kit_die() { ( trap '' PIPE; printf 'claude-kit: error: %s\n' "$*" ) >&2 2>/dev/null || :; exit "${KIT_RC:-1}"; }
 kit_no_temp() { kit_die "cannot write to the temp directory ${TMPDIR:-/tmp}. Make room there or fix its permissions, or set TMPDIR to another directory. Then run this again. Nothing was changed."; }
 
 kit_sha256() {

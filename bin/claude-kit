@@ -5,7 +5,14 @@
 # The GitHub repo releases are downloaded from. Replaced at publish time (build-release.sh --repo).
 KIT_GITHUB_REPO="<owner>/claude-kit"
 
-die() { printf 'claude-kit: error: %s\n' "$*" >&2; exit "${2:-1}"; }
+# Output that cannot be written must not change anything (the reasons: "output helpers" in installer/setup-core.sh). So a closed descriptor becomes /dev/null, and
+# say, in a shell of its own, is the only builtin that prints to the user.
+( : 3>&2 ) || exec 2>/dev/null
+( : 3>&1 ) 2>/dev/null || exec >/dev/null
+( : 3<&0 ) 2>/dev/null || exec </dev/null
+trap '' XFSZ 2>/dev/null
+say() { (trap '' PIPE; printf 'claude-kit: %s\n' "$1") 2>/dev/null || :; }
+die() { say "error: $*" >&2; exit "${2:-1}"; }
 
 no_temp() { die "cannot write to the temp directory ${TMPDIR:-/tmp}. Make room there or fix its permissions, or set TMPDIR to another directory. Then run this again. Nothing was changed."; }
 
@@ -88,14 +95,14 @@ case "$cmd" in
     url="${url%/}"
     dl=$(mktemp -d "${TMPDIR:-/tmp}/claude-kit-update.XXXXXX") || no_temp
     trap 'rm -rf "$dl"' EXIT
-    echo "claude-kit: downloading $url/install.sh"
+    say "downloading $url/install.sh"
     fetch "$url/install.sh" "$dl/install.sh" || die "download failed: $url/install.sh"
     fetch "$url/SHA256SUMS" "$dl/SHA256SUMS" || die "download failed: $url/SHA256SUMS"
     want=$(awk '$2 == "install.sh" || $2 == "*install.sh" { print $1; exit }' "$dl/SHA256SUMS")
     got=$(sha256_of "$dl/install.sh")
     [ -n "$want" ] || die "SHA256SUMS has no entry for install.sh; refusing to run the download"
     [ "$want" = "$got" ] || die "checksum mismatch for install.sh (expected $want, got $got); refusing to run the download"
-    echo "claude-kit: checksum verified ($got)"
+    say "checksum verified ($got)"
     # A recorded profile that is missing right now (deleted, renamed, an unmounted disk) is skipped for
     # this run only. It stays in the manifest, so uninstall still cleans it if it comes back. The CLI
     # never writes the manifest itself; only the installer run does.
@@ -103,7 +110,7 @@ case "$cmd" in
     { while IFS= read -r p; do
       [ -n "$p" ] || continue
       if [ -d "$p" ]; then set -- "$@" --profile "$p"; kept=$((kept + 1))
-      else echo "claude-kit: warning: profile $(printf '%s' "$p" | tr -d '[:cntrl:]') does not exist right now; skipping it for this update (it stays recorded)" >&2; fi
+      else say "warning: profile $(printf '%s' "$p" | tr -d '[:cntrl:]') does not exist right now; skipping it for this update (it stays recorded)" >&2; fi
     done; :; } <<EOF || no_temp      # (bash 3.2 puts the list in a file there)
 $(jq -r '.profiles[]' "$m")
 EOF

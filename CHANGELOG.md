@@ -33,6 +33,11 @@
   install record no longer empties that record.
 - When the temp directory is full or cannot be written, a run stops, says why, and the next run finishes it. Before,
   uninstall could remove the kit home but leave its links and hooks, and an install could empty `settings.json`.
+- Output that cannot be written (closed, a log on a full disk, a pipe that nobody reads) no longer changes what a run
+  does: it finishes the work, and the exit code says so. Before, with the bash 3.2 of macOS, an uninstall could then
+  remove the kit home, leave the hooks and links, and lose a skill that you had edited.
+- Uninstall looks at the disk before it removes the kit home. The kit home stays, with exit 1, while a link, a hook, an
+  original of yours or an edited item is not taken care of, also when a `settings.json` with kit hooks is not valid JSON.
 - Kit links and hooks are recognised when the kit home has a second path, for example under a symlinked HOME.
 - `doctor` also fails on an empty `settings.json` with jq 1.6, and when the kit's own list of hooks is damaged.
 - A `settings.json` with only white space is treated like an empty one: the installer no longer stops at it.
