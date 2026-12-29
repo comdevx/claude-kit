@@ -181,29 +181,95 @@ slowness() {
   case "$s" in ''|*[!0-9]*|0) s=4 ;; esac; echo "$s"
 }
 
+# as_fast NAME RC SCRIPT INPUT: the script answers this input with RC, and in less than 100 ms on a fast laptop. A time limit alone would measure the
+# machine: whatever else it does stretches 50 ms to 400, and how much changes from one second to the next, so a factor measured before is no help.
+# So a job that takes 50 ms on that laptop (it starts the same programs as a guard) runs in turns with the script, and the script may take less than twice as
+# long: a slow or a busy machine slows both. Best of 5 each, as load only ever adds time; up to 25 where 5 are not enough. (Needs perl.)
+as_fast() {
+  local job='i=$(cat); d=$(cd "$(dirname /tmp)" && pwd); "$BASH" -n -c "a; b"; printf x | perl -e "my \$x = 0; for (1 .. 330000) { \$x += length(qq(a\$_)) if qq(k\$_) =~ /7\$/ } print \$x"' rc ms than ok
+  read -r rc ms than ok <<<"$(perl -MTime::HiRes=time -e 'my ($bash, $script, $input, $job) = @ARGV; my ($ms, $than, $rc, $n) = (1e9, 1e9, "none", 0);
+    my $run = sub { my $t = time; system(@_); 1000 * (time - $t) };
+    while ($n < 5 or $n < 25 and $ms >= 2 * $than) { $n++;
+      my $w = $run->("/bin/sh", "-c", "exec \"\$0\" -c \"\$1\" <\"\$2\" >/dev/null", $bash, $job, $input); $than = $w if $w < $than;
+      $w = $run->("\"$bash\" \"$script\" <\"$input\" >/dev/null 2>&1"); ($ms, $rc) = ($w, $? >> 8) if $w < $ms }
+    printf "%s %d %d %s", $rc, $ms, $than, $ms < 2 * $than ? "yes" : "no"' "$BASH_BIN" "$3" "$4" "$job")"
+  if [ "$rc" = "$2" ] && [ "$ok" = yes ]; then pass "$1"; else fail "$1" "exit code $rc, $ms ms; a job of 50 ms on a fast laptop takes $than ms here"; fi
+  echo "# $1: $ms ms for $(wc -c <"$4" | tr -d ' ') bytes, $than ms for the job of 50 ms"
+}
+
+# guard_limit COMMAND: $HOOK is a guard that denies this command (json makes its input). It gives up after 2 s and allows the call, so that it never
+# holds one up; CLAUDE_KIT_GUARD_LIMIT=<1 to 9999> is another limit, for tests, and no other value of it may count: 0 would be no limit at all.
+# A module that perl loads first writes down what the guard sets, and sets nothing, so that no answer depends on how busy the machine is. With STUCK=1
+# it does set the limit, and then keeps the guard busy for a minute.
+guard_limit() {
+  local v want name got t; mkdir -p "$T/pm"
+  cat > "$T/pm/SeenAlarm.pm" <<'PM'
+package SeenAlarm;
+BEGIN { *CORE::GLOBAL::alarm = sub { open my $f, ">>", $ENV{SEEN} or die; print $f "$_[0]\n"; close $f; $ENV{STUCK} or return; CORE::alarm($_[0]); my $end = time + 60; select undef, undef, undef, 0.1 while time < $end } }
+1;
+PM
+  limited() { : > "$T/seen"; OUT="$(json "$1" | env PERL5OPT="-I$T/pm -MSeenAlarm" SEEN="$T/seen" ${2+"$2"} ${3+"$3"} "$BASH_BIN" "$HOOK" 2>&1)"; RC=$?; }
+  limited "$1"; assert_eq "limit: 2 s when CLAUDE_KIT_GUARD_LIMIT is not set" 2 "$(cat "$T/seen")"
+  while IFS='|' read -r v want name; do
+    limited "$1" "CLAUDE_KIT_GUARD_LIMIT=$v"; got=$(cat "$T/seen"); assert_eq "limit: $name counts as $want" "$want" "$got"
+    case "$got" in 2|7|60|9999) assert_eq "limit: $name, the command is still denied" 2 "$RC" ;; esac
+  done <<'V'
+|2|empty
+0|2|0
+00|2|00
+0000|2|0000
+007|2|007
+-1|2|-1
++7|2|+7
+1.5|2|1.5
+1e3|2|1e3
+0x10|2|0x10
+ 7|2|a number after a space
+7 |2|a number before a space
+7s|2|7s
+abc|2|a word
+10000|2|10000 (too long)
+99999999999999999999999999|2|a huge number
+7|7|7
+60|60|60
+9999|9999|9999
+V
+  for v in 0 abc 99999999999999999999999999 1; do
+    t=$SECONDS; limited "$1" "CLAUDE_KIT_GUARD_LIMIT=$v" STUCK=1; t=$((SECONDS - t))
+    if [ "$RC" = 0 ] && [ -z "$OUT" ] && [ "$t" -lt 50 ]; then pass "limit: with $v a guard that is stuck gives up and allows the call"; else fail "limit: with $v a guard that is stuck gives up and allows the call" "rc=$RC after $t s, $OUT"; fi
+  done
+}
+
 # side CASE...: runs these functions (with arguments: "name arg") side by side and then prints what they printed, in the order given. For cases
 # that do not depend on each other: each has a shell of its own, so what it sets is gone after it, and a directory of its own, which the
 # function `alone` of the suite gets as its argument first. KIT_TEST_JOBS=<n>: at most so many at once. KIT_TEST_TIMES=1 shows how long each took.
 # A case that does nothing must not look like one that passes: it fails if there is no such function, if it ends early, if it prints no result
-# (a PASS, FAIL or SKIP line), and if it is not done after KIT_TEST_LIMIT seconds (300, times $SLOW of the suite, or 4 on a CI runner). Then it is
-# ended with everything it has started (kill_tree), and the other cases go on.
+# (a PASS, FAIL or SKIP line), and if it hangs: no new output for KIT_TEST_LIMIT seconds (300, times $SLOW of the suite, or 4 on a CI runner). Then
+# it is ended with everything it has started (kill_tree), and the other cases go on. The limit counts from the last output, not from the start: a
+# case with many steps takes minutes on a busy machine and hangs no more than a short one. Ten times the limit in all is the end in any case.
 CPUS="$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null)"; case "$CPUS" in ''|*[!0-9]*|0) CPUS=2 ;; esac
 JOBS="${KIT_TEST_JOBS:-$((CPUS < 5 ? CPUS * 2 + 2 : 12))}"
 alone() { :; }
 side() {
-  local _slow="${SLOW:-${CI:+4}}" _limit _dir="$T/side.$RANDOM" _next=1 _live _i _c f p q _why _running _pid _start; _pid=(); _start=(); _why=(); _limit="${KIT_TEST_LIMIT:-$((300 * ${_slow:-1}))}"
+  local _slow="${SLOW:-${CI:+4}}" _limit _dir="$T/side.$RANDOM" _next=1 _live _i _c f p q _why _running _pid _start _last _size _tick=""; _pid=(); _start=(); _last=(); _size=(); _why=(); _limit="${KIT_TEST_LIMIT:-$((300 * ${_slow:-1}))}"
   [ $# -gt 0 ] || fail "side" "no case given"
   while :; do
     _running=" $(jobs -pr) "; _running="${_running//$'\n'/ }"; _live=0; _i=0
     while _i=$((_i + 1)); [ "$_i" -lt "$_next" ]; do
       case "$_running" in *" ${_pid[_i]:-none} "*) ;; *) _pid[_i]=""; continue ;; esac
-      if [ $((SECONDS - _start[_i])) -lt "$_limit" ]; then _live=$((_live + 1))
-      else kill_tree "${_pid[_i]}"; wait "${_pid[_i]}" 2>/dev/null; _pid[_i]=""; _why[_i]="not done after $_limit s, stopped"; fi
+      if [ "$_tick" != "$SECONDS" ]; then   # (once a second)
+        q=$(($(wc -c <"$_dir/$_i.out"))); [ "$q" = "${_size[_i]}" ] || { _size[_i]=$q; _last[_i]=$SECONDS; }
+      fi
+      if [ $((SECONDS - _start[_i])) -ge $((10 * _limit)) ]; then _why[_i]="not done after $((10 * _limit)) s, stopped"
+      elif [ $((SECONDS - _last[_i])) -ge "$_limit" ]; then _why[_i]="no new result for $_limit s, stopped"
+      else _live=$((_live + 1)); continue; fi
+      kill_tree "${_pid[_i]}"; wait "${_pid[_i]}" 2>/dev/null; _pid[_i]=""
     done
+    _tick=$SECONDS
     while [ "$_next" -le $# ] && [ "$_live" -lt "$JOBS" ]; do
       _i=$_next; _next=$((_next + 1)); _c="${!_i}"; mkdir -p "$_dir/$_i"; : >"$_dir/$_i.out"
       declare -F "${_c%% *}" >/dev/null || { _why[_i]="there is no such case"; continue; }
-      ( SECONDS=0; alone "$_dir/$_i"; $_c; echo "$SECONDS" >"$_dir/$_i.end" ) >"$_dir/$_i.out" 2>&1 & _pid[_i]=$!; _start[_i]=$SECONDS; _live=$((_live + 1))
+      ( SECONDS=0; alone "$_dir/$_i"; $_c; echo "$SECONDS" >"$_dir/$_i.end" ) >"$_dir/$_i.out" 2>&1 & _pid[_i]=$!; _start[_i]=$SECONDS; _last[_i]=$SECONDS; _size[_i]=0; _live=$((_live + 1))
     done
     [ "$_live" -gt 0 ] || break
     sleep 0.05

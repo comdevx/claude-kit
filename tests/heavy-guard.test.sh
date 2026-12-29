@@ -54,9 +54,8 @@ json() {
     "$T/proj" "$1" "${2:-false}" "${3:-}"
 }
 NL=$'\n'
-hook() { # (the guard gives up after 2 s and allows the command: once more if this machine was that slow)
-  local t i; for i in 1 2 3; do t=$SECONDS; OUT="$(json "$@" | "$BASH_BIN" "$HOOK" 2>&1)"; RC=$?; [ $((SECONDS - t)) -ge 2 ] || break; done
-}
+# (the guard gives up after 2 s, also when the machine is that slow, and allows the command: with more time, only what it decides counts)
+hook() { OUT="$(json "$@" | CLAUDE_KIT_GUARD_LIMIT=60 "$BASH_BIN" "$HOOK" 2>&1)"; RC=$?; }
 DESCRIPTIONS=('' 'Look around' 'npm test and cargo build, then check the page')
 # the suggested command: "" if the message has none
 suggested() { printf '%s\n' "$OUT" | awk 'f&&/^Set run_in_background/{exit} f{print} /^heavy-guard: .*Run exactly this instead:$/{f=1}' | sed '1d;$d'; }
@@ -273,16 +272,14 @@ mkdir "$T/bin"; printf '#!/bin/sh\necho broken >&2; exit 2\n' >"$T/bin/perl"; ch
 badperl() { json 'npm test' | PATH="$T/bin:$PATH" "$BASH_BIN" "$HOOK"; }; try "perl failing with exit 2 is not a denial" badperl
 }
 
-side exact one_word inside own_path hints heavy_1 heavy_2 heavy_3 endless small light_1 light_2 no_command opt_out other_homes readme fail_open
+limit() { guard_limit 'npm test'; }   # how long it may take at most: see guard_limit
 
-# --- speed: best of 5 (load on the machine only ever adds time)
-alone "$T"; SLOW=$(slowness 5)
+side exact one_word inside own_path hints heavy_1 heavy_2 heavy_3 endless small light_1 light_2 no_command opt_out other_homes readme fail_open limit
+
+# --- speed
+alone "$T"
 json "$(printf 'cat > f <<EOF\n%s\nEOF\ncargo build' "$(for i in $(seq 1 400); do echo "line $i: \"npm test\" and \$(cargo build) it's a long here-document"; done)")" >"$T/big.json"
 json 'cd sub && npm run gate 2>&1 | tail -5' >"$T/small.json"
-for f in small big; do
-  best=$(for i in 1 2 3 4 5; do perl -MTime::HiRes=time -e 'my $t = time; system("\"$ARGV[0]\" \"$ARGV[1]\" <$ARGV[2] 2>/dev/null"); print $? >> 8, " ", int(1000 * (time - $t)), "\n"' "$BASH_BIN" "$HOOK" "$T/$f.json"; done | sort -k2n | head -1)
-  if [ "${best% *}" = 2 ] && [ "${best#* }" -lt $((100 * SLOW)) ]; then pass "speed ($f): <$((100 * SLOW)) ms"; else fail "speed ($f): <$((100 * SLOW)) ms" "$best"; fi
-  echo "# speed ($f, $(wc -c <"$T/$f.json" | tr -d ' ') bytes): ${best#* } ms"
-done
+for f in small big; do as_fast "speed ($f)" 2 "$HOOK" "$T/$f.json"; done
 
 finish

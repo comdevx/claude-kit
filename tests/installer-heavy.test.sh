@@ -20,14 +20,11 @@ assert_eq "registered once each, as PreToolUse Bash, in the portable form" \
 # registered <command text> [VAR=val...]: runs every registered PreToolUse hook that matches Bash, as Claude Code does -> RC (2 = denied) ERR
 mkdir -p "$T/proj/.git"
 registered() {
-  local text="$1" c p t i s; shift; RC=0; ERR=""
+  local text="$1" c p s; shift; RC=0; ERR=""
   p=$("$REAL_JQ" -nc --arg c "$text" --arg d "$T/proj" '{session_id: "e2e", cwd: $d, hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: {command: $c}}')
   while IFS= read -r c; do
-    # (a guard gives up after 2 s and allows the command: once more if this machine was that slow)
-    for i in 1 2 3; do
-      t=$SECONDS; printf '%s' "$p" | env -i HOME="$H" PATH="$JQ_PATH" CLAUDE_KIT_STATE="$T/state" ${1+"$@"} "$BASH_BIN" -c "$c" >"$T/ho" 2>"$T/he"; s=$?
-      [ $((SECONDS - t)) -ge 2 ] || break
-    done
+    # (a guard gives up after 2 s, also when the machine is that slow, and allows the command: with more time, only what it decides counts)
+    printf '%s' "$p" | env -i HOME="$H" PATH="$JQ_PATH" CLAUDE_KIT_STATE="$T/state" CLAUDE_KIT_GUARD_LIMIT=60 ${1+"$@"} "$BASH_BIN" -c "$c" >"$T/ho" 2>"$T/he"; s=$?
     case $s in 0) ;; 2) RC=2; ERR="$ERR$(cat "$T/he")" ;; *) RC="failed: $c" ;; esac
   done <<EOT
 $("$REAL_JQ" -r '.hooks.PreToolUse[] | select(.matcher | test("(^|[|])Bash([|]|$)")) | .hooks[].command' "$P/settings.json")

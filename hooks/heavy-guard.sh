@@ -34,7 +34,7 @@ KIT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)" || exit 0
 read -r -d '' GUARD <<'PERL'
 use strict; use warnings;
 my $root = shift; my $input = do { local $/; <STDIN> } // "";
-$SIG{ALRM} = sub { exit 0 }; alarm 2; # never hang a tool call
+$SIG{ALRM} = sub { exit 0 }; alarm(($ENV{CLAUDE_KIT_GUARD_LIMIT} // "") =~ /^([1-9]\d{0,3})$/ ? $1 : 2); # never hang a tool call (the variable is for tests on a busy machine)
 
 sub jstr { # decoded value of the first JSON string at key $_[1]
   my ($j, $k) = @_; return undef unless $j =~ /"\Q$k\E"\s*:\s*"/g;

@@ -31,7 +31,7 @@ case "$input" in *kill*) ;; *) exit 0 ;; esac # fast exit for most commands
 read -r -d '' GUARD <<'PERL'
 use strict; use warnings; no warnings 'recursion';
 my $input = do { local $/; <STDIN> } // ""; my $linux = $^O eq "linux";
-$SIG{ALRM} = sub { exit 0 }; alarm 2; # never hang a tool call
+$SIG{ALRM} = sub { exit 0 }; alarm(($ENV{CLAUDE_KIT_GUARD_LIMIT} // "") =~ /^([1-9]\d{0,3})$/ ? $1 : 2); # never hang a tool call (the variable is for tests on a busy machine)
 
 sub jstr { # decoded value of the first JSON string at key $_[1]
   my ($j, $k) = @_; return undef unless $j =~ /"\Q$k\E"\s*:\s*"/g;

@@ -100,6 +100,7 @@ Without a terminal you must pass `--profile` or `--all`, otherwise it prints the
 | `--dry-run` | Print every planned change and touch nothing. |
 | `--list-profiles` | Print the detected profiles and exit. |
 | `--uninstall` | Same as `claude-kit uninstall`. |
+| `--custom ...` | Same as `claude-kit custom ...`; must be the last option. |
 
 ### Testing / isolated install
 
@@ -182,8 +183,81 @@ path to use.
 | `claude-kit status` | Show installed version, kit home, profiles and mode. |
 | `claude-kit profiles` | Detect profiles again and (re)configure them (menu, or the installer options). `--list` only prints them. |
 | `claude-kit update` | Download the latest `install.sh` and `SHA256SUMS`, verify the checksum, and re-run it with your recorded profiles and mode. A mismatch is refused. |
-| `claude-kit doctor` | Check `jq` and `bash`, that every kit hook path resolves, that `heavy-lock` can run, that shared links are still links, that rule files are within the size cap, that each `CLAUDE.md` has its block, and that `settings.json` is valid JSON. Prints a fix for every problem. |
+| `claude-kit doctor` | Check `jq` and `bash`, that every kit hook path resolves, that `heavy-lock` can run, that shared links are still links, that rule files are within the size cap, that each `CLAUDE.md` has its block, and that `settings.json` is valid JSON. A file that several profiles share is checked once. Prints a fix for every problem. |
+| `claude-kit custom` | Record what you removed or changed on purpose, so that `doctor` accepts it and updates keep it. See [Keeping your own changes](#keeping-your-own-changes). |
 | `claude-kit uninstall` | Remove the managed `CLAUDE.md` blocks, the kit hook entries, and the links and copies the kit created (from its manifest only), then the kit home. Offers to restore each `.backup` the kit made (`--yes` restores them all); backups the kit did not make are never touched. A fresh install followed by an uninstall leaves your profile byte-identical. |
+
+### Keeping your own changes
+
+If you remove a kit hook, replace it by your own, take the claude-kit block out of `CLAUDE.md`, or remove or
+replace a kit skill, command or agent, `doctor` reports a problem. The next update puts back a hook, the block, and
+a skill, command or agent that is missing. What it does with one that you replaced depends on how the kit installed it:
+
+- As a link (the normal case): the update leaves yours in place and prints `SKIP`, and `doctor` goes on reporting it.
+- As a copy (where symlinks are unavailable, such as Git Bash): a copy that you edited, added a file to or replaced is
+  moved to `.claude-kit-backups` in the profile, and the kit's own is installed again.
+
+A recorded change is kept in both cases, and `doctor` accepts it. Make the change first, then record it:
+
+```sh
+claude-kit custom add hooks/lessons-index CLAUDE.md skills/recheck   # these items
+claude-kit custom add --all        # everything doctor reports that the kit had installed; prints each
+claude-kit custom                  # list the records
+claude-kit custom undo hooks/lessons-index    # the next update puts it back
+```
+
+Items are `CLAUDE.md` (the block), `hooks/<name>`, `skills/<name>`, `commands/<name>` and `agents/<name>`.
+A hook script that is registered more than once also needs its argument, as in `hooks/session-start:code`;
+`doctor` prints the exact names. `add` and `undo` take `--dry-run`, and `--profile <dir>` for one profile only.
+
+- Nothing is recorded unless you ask for it, and everything that is not recorded still fails in `doctor`.
+- A record belongs to one real file, so profiles that share a file share the record.
+- A record counts only while the item is missing or changed. If the item is there again as the kit installs it,
+  `doctor` calls the record stale, which is not a failure, and updates treat the item like any other. A
+  skill, command or agent with the kit's content counts as installed, as a copy or as a link.
+- An edit made through a link changes the kit home, not your profile. `doctor` does not report it, and the next update
+  saves your version in `.claude-kit-backups` and installs its own. To keep your version, replace the link by a copy of
+  it before that update (later, take it from `.claude-kit-backups`), and record that. For a skill:
+
+  ```sh
+  cd ~/.claude/skills && cp -RL recheck ../my-recheck && rm recheck && mv ../my-recheck recheck
+  claude-kit custom add skills/recheck
+  ```
+
+- Every update lists the recorded items that it left out. Hooks, skills, commands and agents that are new in a
+  release are still installed. `--all` never records them; to decline a new one, name it.
+- After an install, update or uninstall that did not finish, `doctor` says so and `--all` is refused until you
+  have finished it: what is not installed yet would look like something you removed. `doctor` prints the command that
+  finishes it, in most cases `claude-kit update`. That puts back what you removed, so record by name first what you
+  want to keep. For a run of 0.2.0 or older this does not always hold; the next points say what to do.
+- An install by 0.2.0 or older that was stopped (Ctrl-C) leaves no trace of that. `doctor` then goes by what is missing:
+  it says "did not finish" when a profile lacks an item of the kit home and nothing explains why. And `--all` records
+  only what those versions had certainly installed. It prints the rest as `not recorded`, with the command that records
+  it by name; what you do not record, the next update installs. Mostly this is about `hooks/heavy-guard` and
+  `hooks/kill-guard`, which 0.2.0 added: if both are missing, you may have removed them, or the update to 0.2.0 was
+  stopped before it added them.
+- An uninstall by the installer of 0.2.0 or older that was stopped looks, in most cases, as if you had removed the
+  things yourself. `doctor` then lists what is missing but does not say "did not finish", and `--all` records it:
+  links, the `CLAUDE.md` block and, if a newer version than 0.2.0 had installed the kit, also the hooks, with
+  `hooks/heavy-guard` and `hooks/kill-guard`. So after such a stop, first finish the uninstall
+  (`claude-kit uninstall`), or install again to keep the kit. `--all` prints every record that it makes. If they are
+  made already, take them back by name (`claude-kit custom` lists them, `claude-kit custom undo <item>...`), then run
+  `claude-kit update`.
+- Where the kit installs copies, 0.2.0 or older may have left one half-written when it was stopped, and `--all` can take
+  that for your change. `claude-kit custom undo skills/<name>` and an update bring the whole one back.
+- In Shared mode, change and record the primary's files. If a secondary profile has a file of its own where the
+  link to the primary belongs, the next update replaces it, so it cannot be recorded.
+- `doctor` still checks that a kit script which your own hook command runs is there.
+- The records are the `customs` list in `<kit home>/state/install.json`; uninstall removes them with the kit
+  home. If the list is damaged, every command that would change something stops and prints how to repair it.
+
+Uninstall keeps what you wrote between the claude-kit markers in `CLAUDE.md` and removes only the markers and the
+kit's import. It removes your own hook commands that run a script in the kit home, as that script is then gone,
+and prints them.
+
+Version 0.2.0 and older do not have this command, and an update from them puts everything back. Record first,
+with the new installer, and then update: `bash install.sh --custom add --all`, or name the items (with
+`--kit-home <dir>` before `--custom` if yours is not the default).
 
 ## Automatic code vs non-code detection
 
@@ -273,7 +347,8 @@ For runs without a user, such as `claude -p` in CI, it is simpler to turn the gu
   cover this text either.)
 - **For one session**: start it with the variable, as in `HEAVY_GUARD_OFF=1 claude`.
 - **For good**: set the variable in the `env` part of a profile's `settings.json`, and start a new
-  session. (Deleting the hook entry works only until the next update, which adds it again.)
+  session. (If you delete the hook entry instead, record that with `claude-kit custom add hooks/heavy-guard`, or the
+  next update adds it again.)
 
 ```json
 { "env": { "HEAVY_GUARD_OFF": "1", "KILL_GUARD_OFF": "1" } }

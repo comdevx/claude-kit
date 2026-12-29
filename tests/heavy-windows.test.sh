@@ -40,8 +40,8 @@ if [ -n "$WIN" ]; then
   echo "SKIP the queue without perl, and guards that deny: not on Windows"
 else
   no_queue "no perl" "no job queue without perl" env PATH="$BIN"
-  # guard <jq|nojq> <name>: run_hook, once more if this machine was so slow that the guard gave up after 2 s and allowed the command
-  guard() { local t i; for i in 1 2 3; do t=$SECONDS; run_hook "$1" "$REPO/hooks/$2.sh"; [ $((SECONDS - t)) -ge 2 ] || break; done; }
+  # guard <jq|nojq> <name>: run_hook, with more time than the 2 s after which a guard gives up and allows the command
+  guard() { CLAUDE_KIT_GUARD_LIMIT=60 run_hook "$1" "$REPO/hooks/$2.sh"; }
   # with perl, and jq or not: the same calls are denied, so what is tested above is not simply a guard that never denies
   if command -v perl >/dev/null 2>&1; then
     for mode in $MODES; do

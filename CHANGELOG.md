@@ -1,5 +1,45 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `claude-kit custom`: record what you removed or changed on purpose (a kit hook, the `CLAUDE.md` block, a kit
+  skill, command or agent). `doctor` then reports it as intentional, and an update or re-install leaves it as it
+  is. `custom add <item>...`, `custom add --all`, `custom` (list), `custom undo <item>...`. To keep changes made
+  under 0.2.0 or older, record them with the new installer before updating: `bash install.sh --custom add --all`.
+  Those versions leave no trace of an install that was stopped, so `--all` records only what they had certainly
+  installed, and prints the command for the rest (such as `heavy-guard` and `kill-guard`, when both are missing).
+  Known limit: an uninstall by the installer of 0.2.0 or older that was stopped mostly looks like your own changes.
+  `doctor` may not mention it, and `--all` then records what it had removed: links, the `CLAUDE.md` block and, if a
+  newer version had installed the kit, also the hooks with both guards. Finish that uninstall, or install again,
+  before you use `--all`. To take such records back, use `custom undo` by name, then `claude-kit update`.
+
+### Changed
+
+- `doctor` checks a file that several profiles share only once, and names the hooks that are missing.
+- `doctor` now also fails on a kit hook whose command was changed, on text of your own between the claude-kit
+  markers (the next update replaces both), on a kit item whose link leads somewhere else, and after an install,
+  update or uninstall that did not finish. Where the kit installs copies (no symlinks), it also fails on a skill,
+  command or agent that you edited, added a file to or replaced. An unchanged real copy in place of a kit link is no longer a failure.
+- An empty value for `--profile`, `--primary`, `--kit-home` or `--bin-dir` is an error. It used to mean the default.
+
+### Fixed
+
+- Uninstall no longer deletes what you wrote between the claude-kit markers in `CLAUDE.md`.
+- An uninstall that is stopped while it removes the kit home can no longer be taken for an install, and one that cannot
+  write to the kit home stops before it changes anything.
+- On a full disk, an update no longer puts an incomplete kit home in place of the old one, and a failed copy of the
+  install record no longer empties that record.
+- When the temp directory is full or cannot be written, a run stops, says why, and the next run finishes it. Before,
+  uninstall could remove the kit home but leave its links and hooks, and an install could empty `settings.json`.
+- Kit links and hooks are recognised when the kit home has a second path, for example under a symlinked HOME.
+- `doctor` also fails on an empty `settings.json` with jq 1.6, and when the kit's own list of hooks is damaged.
+- A `settings.json` with only white space is treated like an empty one: the installer no longer stops at it.
+- An update also saves your version of a linked kit skill when all you did was to remove a file from it.
+- After an update that was stopped twice, the record of the first install is no longer lost.
+- Control characters in recorded paths are shown as `^X` instead of being sent to the terminal.
+
 ## 0.2.0 - 2026-12-28
 
 ### Added

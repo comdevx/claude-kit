@@ -13,9 +13,8 @@ json() {
     /tmp "$1" "${2:-false}" "${3:-Stop my server}"
 }
 NL=$'\n'
-hook() { # (the guard gives up after 2 s and allows the command: once more if this machine was that slow)
-  local t i; for i in 1 2 3; do t=$SECONDS; OUT="$(json "$1" | "$BASH_BIN" "$HOOK" 2>&1)"; RC=$?; [ $((SECONDS - t)) -ge 2 ] || break; done
-}
+# (the guard gives up after 2 s, also when the machine is that slow, and allows the command: with more time, only what it decides counts)
+hook() { OUT="$(json "$1" | CLAUDE_KIT_GUARD_LIMIT=60 "$BASH_BIN" "$HOOK" 2>&1)"; RC=$?; }
 allow() { local c; for c in "$@"; do hook "$c"; if [ $RC = 0 ] && [ -z "$OUT" ]; then pass "allow: ${c//$NL/\\n}"; else fail "allow: ${c//$NL/\\n}" "rc=$RC $OUT"; fi; done; }
 deny() { local c; for c in "$@"; do hook "$c"; if [ $RC = 2 ] && [[ "$OUT" == kill-guard:* ]]; then pass "deny: ${c//$NL/\\n}"; else fail "deny: ${c//$NL/\\n}" "rc=$RC $OUT"; fi; done; }
 
@@ -134,18 +133,17 @@ mkdir "$T/bin"; printf '#!/bin/sh\necho broken >&2; exit 2\n' >"$T/bin/perl"; ch
 badperl() { json 'pkill x' | PATH="$T/bin:$PATH" "$BASH_BIN" "$HOOK"; }; try "perl failing with exit 2 is not a denial" badperl
 }
 
-side by_name wrapped scripts searched odd_forms known_pids only_looks the_rest
+limit() { guard_limit 'pkill x'; }   # how long it may take at most: see guard_limit
 
-# --- speed of ordinary calls: about 10 ms without the word "kill", 25 ms with it. The 100 ms here is a test bound with
-# room for a slow machine; best of 5, because load only ever adds time.
+side by_name wrapped scripts searched odd_forms known_pids only_looks the_rest limit
+
+# --- speed of ordinary calls: about 10 ms without the word "kill", 25 ms with it. The limit of as_fast is a test bound with room.
 json "$(printf 'cat > f <<EOF\n%s\nEOF\npkill x' "$(for i in $(seq 1 400); do echo "line $i: \"pkill x\" and it's a long here-document"; done)")" >"$T/big.json"
 json 'for p in $(pgrep x); do kill $p; done' >"$T/small.json"; json 'ls -la' >"$T/none.json"
 SLOW=$(slowness 5)
 for f in none small big; do
-  best=$(for i in 1 2 3 4 5; do perl -MTime::HiRes=time -e 'my $t = time; system("$ARGV[0] $ARGV[1] <$ARGV[2] 2>/dev/null"); print $? >> 8, " ", int(1000 * (time - $t)), "\n"' "$BASH_BIN" "$HOOK" "$T/$f.json"; done | sort -k2n | head -1)
-  want=2; [ $f = none ] && want=0
-  if [ "${best% *}" = $want ] && [ "${best#* }" -lt $((100 * SLOW)) ]; then pass "speed ($f): <$((100 * SLOW)) ms"; else fail "speed ($f): <$((100 * SLOW)) ms" "$best"; fi
-  echo "# speed ($f, $(wc -c <"$T/$f.json" | tr -d ' ') bytes): ${best#* } ms"
+  want=2; [ $f != none ] || want=0
+  as_fast "speed ($f)" $want "$HOOK" "$T/$f.json"
 done
 
 # the real limit: the hook gives up after 2 s and allows the command, however strange the text is

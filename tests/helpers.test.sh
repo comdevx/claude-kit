@@ -49,6 +49,14 @@ suite <<<'. "$HELPERS"; only_tools "$T/x" cat no-such-program; pass x'; assert_e
 suite <<<'. "$HELPERS"; rm() { :; }; trap "command rm -rf \"$T\"" EXIT; SYSTEM=("$T/s"); SYSTEM_PATH="$T/s"; mkdir "$T/s"; printf "#!/bin/sh\n" >"$T/s/jq"; chmod +x "$T/s/jq"; tools "$T/x" jq; pass x'
 assert_eq "a jq in the PATH without jq: the suite fails" "1|1|0" "$WD_RC|$(grep -c 'jq is there' <<<"$WD_OUT")|$(grep -c '^PASS' <<<"$WD_OUT")"
 
+# ---------------------------------------------------------------- as_fast: it must not pass whatever a script does
+suite <<'S'
+. "$HELPERS"; : >"$T/in"
+script() { printf "cat >/dev/null; $1\n" >"$T/s.sh"; as_fast "$2" 2 "$T/s.sh" "$T/in"; }
+script 'exit 2' quick; script 'sleep 0.2; exit 2' waits; script 'perl -e "my \$x; \$x .= length for 1 .. 3000000"; exit 2' works; script 'exit 0' "other code"
+S
+assert_eq "as_fast: a quick script passes, one that waits, one that works too long and one with another exit code do not" "PASS quick,FAIL waits,FAIL works,FAIL other code," "$(grep -oE '^(PASS|FAIL) (quick|waits|works|other code)' <<<"$WD_OUT" | tr '\n' ,)"
+
 # ---------------------------------------------------------------- side
 suite KIT_TEST_JOBS=2 <<'S'
 . "$HELPERS"
@@ -86,12 +94,19 @@ long() { sleep "$LONG"; pass "long $1"; }
 side hangs "long 1" "long 2"; pass "the suite goes on"
 S
 assert_eq "side: a case that never ends is stopped and fails, the others count" "1|# 4 passed, 1 failed" "$WD_RC|$(tail -1 <<<"$WD_OUT")"
-assert_has "... it says so" "$WD_OUT" "FAIL all of: hangs -- not done after $((6 * SLOWER)) s, stopped"
+assert_has "... it says so" "$WD_OUT" "FAIL all of: hangs -- no new result for $((6 * SLOWER)) s, stopped"
 sleep 0.3; left=""; n=0; while read -r p; do n=$((n + 1)); ! alive "$p" || left="$left $p"; done <"$PIDS"
 assert_eq "... with everything it has started" "2 started, left:" "$n started, left:$left"
 [ -z "$left" ] || kill -KILL $left
 alive $stranger && pass "... and nothing else" || fail "... and nothing else" "a process of the suite around it is gone"
 kill $stranger; wait $stranger 2>/dev/null
+
+# The limit is for a case that hangs, not for a slow machine: a case that goes on to print results is not stopped, however long it takes in all.
+# (One that prints without end is stopped after ten times the limit.)
+suite KIT_TEST_LIMIT=$((3 * SLOWER)) STEP=$((2 * SLOWER)) <<<'. "$HELPERS"; steady() { local i; for i in 1 2 3 4; do sleep "$STEP"; pass "step $i"; done; }; side steady'
+assert_eq "side: a case that takes longer than the limit, but goes on, is not stopped" "0|# 4 passed, 0 failed" "$WD_RC|$(tail -1 <<<"$WD_OUT")"
+suite KIT_TEST_LIMIT=1 <<<'. "$HELPERS"; endless() { while :; do pass again; sleep 0.2; done; }; good() { pass good; }; side endless good'
+assert_eq "side: a case that prints results without end is stopped too" "1|1" "$WD_RC|$(grep -c 'FAIL all of: endless -- not done after 10 s, stopped' <<<"$WD_OUT")"
 
 # ---------------------------------------------------------------- kill_tree without a ps that knows -o
 if [ -r /proc/self/stat ]; then
@@ -99,6 +114,13 @@ if [ -r /proc/self/stat ]; then
   ps() { return 1; }; n=$(tree_of $top | grep -c .); kill_tree $top; unset -f ps; wait $top 2>/dev/null
   assert_eq "kill_tree by /proc: the process, and the two below it" "3|" "$n|$(tree_of $top)"
   alive $stranger && pass "... and nothing else" || fail "... and nothing else" "gone"; kill $stranger; wait $stranger 2>/dev/null
+
+# The limit is for a case that hangs, not for a slow machine: a case that goes on to print results is not stopped, however long it takes in all.
+# (One that prints without end is stopped after ten times the limit.)
+suite KIT_TEST_LIMIT=$((3 * SLOWER)) STEP=$((2 * SLOWER)) <<<'. "$HELPERS"; steady() { local i; for i in 1 2 3 4; do sleep "$STEP"; pass "step $i"; done; }; side steady'
+assert_eq "side: a case that takes longer than the limit, but goes on, is not stopped" "0|# 4 passed, 0 failed" "$WD_RC|$(tail -1 <<<"$WD_OUT")"
+suite KIT_TEST_LIMIT=1 <<<'. "$HELPERS"; endless() { while :; do pass again; sleep 0.2; done; }; good() { pass good; }; side endless good'
+assert_eq "side: a case that prints results without end is stopped too" "1|1" "$WD_RC|$(grep -c 'FAIL all of: endless -- not done after 10 s, stopped' <<<"$WD_OUT")"
 else echo "SKIP kill_tree by /proc: there is none"; fi
 with_timeout 1 sh -c 'sleep 600 & echo $!; sleep 600; :'; assert_eq "with_timeout: 124" 124 "$WD_RC"; sleep 0.2
 ! alive "$WD_OUT" && pass "... the process below it is gone too" || { fail "... the process below it is gone too" "$WD_OUT"; kill "$WD_OUT"; }

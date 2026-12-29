@@ -175,6 +175,17 @@ if [ -x /bin/dash ]; then
   fi
 fi
 
+# ---------------------------------------------------------------- the temp directory is full (nothing can be written to a file), or not there
+new_home "full home"; mkdir -p "$H/.claude"; before=$(tree "$H")
+case "${OSTYPE:-}" in msys*|cygwin*) ;; *)
+  for how in file pipe; do
+    run_in "$BASH_BIN" -c 'trap "" XFSZ; ulimit -S -f 0; if [ "$2" = file ]; then "$BASH" "$1" --all --yes; else cat "$1" | "$BASH" -s -- --all --yes; fi' _ "$DIST/install.sh" $how
+    assert_has "full temp directory ($how): the installer names it" "$OUT" "cannot write to the temp directory"; assert_tree_same "full temp directory ($how): nothing changed" "$before" "$(tree "$H")"
+  done ;;
+esac
+mv "$T/tmp" "$T/tmp.away"; run_inst --all --yes; mv "$T/tmp.away" "$T/tmp"
+assert_eq "no temp directory: refused" 1 "$RC"; assert_has "no temp directory: the installer says what to do" "$OUT" "set TMPDIR to another directory"; assert_tree_same "no temp directory: nothing changed" "$before" "$(tree "$H")"
+
 # ---------------------------------------------------------------- ~/.cursor left alone + CLI link on PATH
 # Cursor support was removed: an existing ~/.cursor is never read or written.
 new_home "cursor home"

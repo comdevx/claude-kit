@@ -14,6 +14,7 @@ KIT_PAYLOAD_SHA256="__PAYLOAD_SHA256__"
 KIT_MARKER="__CLAUDE_KIT_PAYLOAD_BELOW__"
 
 kit_die() { printf 'claude-kit: error: %s\n' "$*" >&2; exit "${KIT_RC:-1}"; }
+kit_no_temp() { kit_die "cannot write to the temp directory ${TMPDIR:-/tmp}. Make room there or fix its permissions, or set TMPDIR to another directory. Then run this again. Nothing was changed."; }
 
 kit_sha256() {
   if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | awk '{print $1}'
@@ -30,16 +31,16 @@ kit_b64d() { # in out
 }
 
 kit_main() {
-  kit_tmp=$(mktemp -d "${TMPDIR:-/tmp}/claude-kit.XXXXXX") || kit_die "cannot create a temp dir"
+  kit_tmp=$(mktemp -d "${TMPDIR:-/tmp}/claude-kit.XXXXXX") || kit_no_temp
   trap 'rm -rf "$kit_tmp"' EXIT
   trap 'rm -rf "$kit_tmp"; exit 130' INT TERM
   if [ -f "$0" ] && grep -q "^$KIT_MARKER\$" "$0" 2>/dev/null; then
-    awk -v m="$KIT_MARKER" 'f { print } $0 == m { f = 1 }' "$0" > "$kit_tmp/payload.b64"
+    awk -v m="$KIT_MARKER" 'f { print } $0 == m { f = 1 }' "$0" > "$kit_tmp/payload.b64" || kit_no_temp
   elif [ ! -t 0 ]; then
     # Piped (curl ... | bash): the shell has read the script only up to the line that called us,
     # so the rest of stdin is the marker line followed by the payload.
-    cat > "$kit_tmp/rest"
-    awk -v m="$KIT_MARKER" 'f { print } $0 == m { f = 1 }' "$kit_tmp/rest" > "$kit_tmp/payload.b64"
+    cat > "$kit_tmp/rest" || kit_no_temp
+    awk -v m="$KIT_MARKER" 'f { print } $0 == m { f = 1 }' "$kit_tmp/rest" > "$kit_tmp/payload.b64" || kit_no_temp
   fi
   if [ ! -s "$kit_tmp/payload.b64" ]; then
     [ -n "${BASH_VERSION:-}" ] || kit_die "embedded payload not found: this shell reads piped scripts ahead. Pipe into bash instead (curl -fsSL <url>/install.sh | bash), or download install.sh and run: bash install.sh. Nothing was changed."
@@ -50,7 +51,7 @@ kit_main() {
   if [ "$kit_got" != "$KIT_PAYLOAD_SHA256" ]; then
     KIT_RC=3 kit_die "payload checksum mismatch (expected $KIT_PAYLOAD_SHA256, got $kit_got). The file is corrupted or truncated; download it again and compare it with SHA256SUMS from the release page. Nothing was changed."
   fi
-  mkdir "$kit_tmp/p" || kit_die "cannot create a temp dir"
+  mkdir "$kit_tmp/p" || kit_no_temp
   (cd "$kit_tmp/p" && gzip -dc ../payload.tar.gz | tar -xf -) || kit_die "cannot extract the payload"
   command -v bash >/dev/null 2>&1 || kit_die "bash is required"
   CLAUDE_KIT_PAYLOAD_DIR="$kit_tmp/p" CLAUDE_KIT_VERSION="$KIT_VERSION" bash "$kit_tmp/p/installer/setup-core.sh" "$@"

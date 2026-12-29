@@ -30,7 +30,10 @@ jobs:
         shell: bash
         run: git config --global core.autocrlf false
 
+      # tests/installer-old.test.sh builds the released versions from their tags, and fails on a runner that does not have them.
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # the whole history, with all tags
 
       - name: Ensure jq (Linux)
         if: runner.os == 'Linux'
