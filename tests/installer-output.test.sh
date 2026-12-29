@@ -40,7 +40,8 @@ lost() {
   local how="$1"; shift; rm -f "$T/rc" "$T/gone"; : > "$T/got"
   case "$how" in
     "stdout closed") go "$@" 2> "$T/got" >&- ;;
-    "stderr closed") go "$@" > "$T/got" 2>&- ;;
+    "stderr closed") go "$@" > "$T/got" 2>&- ;;     # (the env of Ubuntu 26.04 opens it on /dev/null; case "closed" goes without env)
+    "stderr on /dev/null") go "$@" > "$T/got" 2>/dev/null ;;
     "both closed") go "$@" >&- 2>&- ;;
     # a file that cannot grow: the place to write is behind the limit. Nothing is ever written there
     "a full log") { dd if=/dev/null bs=1024 seek=65536 conv=notrunc 2>/dev/null; (ulimit -f 20480; go "$@" 2>&1); } > "$T/log" ;;
@@ -92,7 +93,9 @@ closed() { # a closed descriptor would be given to the next file or pipe, and me
 }
 question() { # nobody can answer a question that is not shown
   local how; start; printf 'y\n' > "$T/answer"
-  for how in "stderr closed" "both closed" "stderr without a reader" "a full log"; do
+  # claude-kit and install.sh open a closed stderr on /dev/null before the installer starts
+  again installed; now=$(tree "$H"); PROG="$KH/bin/claude-kit" TTYF="$T/answer" lost "stderr closed" uninstall; assert_eq "the question of claude-kit uninstall, stderr closed: exit 1" 1 "$RC"; assert_tree_same "... and nothing was changed" "$now" "$(tree "$H")"
+  for how in "stderr closed" "stderr on /dev/null" "both closed" "stderr without a reader" "a full log"; do
     again installed; now=$(tree "$H"); TTYF="$T/answer" lost "$how" --uninstall; assert_eq "the question of the uninstall, $how: exit 1" 1 "$RC"; assert_tree_same "... and nothing was changed" "$now" "$(tree "$H")"
     again fresh; now=$(tree "$H"); TTYF="$T/answer" lost "$how" --profile "$A"; assert_eq "the question of the install, $how: exit 1" 1 "$RC"; assert_tree_same "... and nothing was changed" "$now" "$(tree "$H")"
   done

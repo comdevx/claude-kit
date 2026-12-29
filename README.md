@@ -96,7 +96,7 @@ Without a terminal you must pass `--profile` or `--all`, otherwise it prints the
 | `--kit-home <dir>` | Where the kit files live. Default `~/.claude-kit` (or `$CLAUDE_KIT_HOME`). |
 | `--no-cli` | Do not link the `claude-kit` CLI anywhere (env `CLAUDE_KIT_NO_CLI=1`). |
 | `--bin-dir <dir>` | Link the `claude-kit` CLI into this dir (env `CLAUDE_KIT_BIN_DIR`); default `~/.local/bin` or `~/bin` when on `PATH`. |
-| `--yes` | Answer yes to every question (installing `jq`, continuing while Claude Code runs, restoring backups on uninstall). |
+| `--yes` | Answer yes to every question (installing `jq`, continuing while Claude Code runs, restoring backups on uninstall). Needed when stderr is closed or goes to `/dev/null`: a question that nobody can see counts as "no". It does not choose the profiles: add `--profile` or `--all`. |
 | `--dry-run` | Print every planned change and touch nothing. |
 | `--list-profiles` | Print the detected profiles and exit. |
 | `--uninstall` | Same as `claude-kit uninstall`. |

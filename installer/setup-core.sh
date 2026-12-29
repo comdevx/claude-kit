@@ -7,6 +7,7 @@
 # A closed descriptor: the next file or pipe that is opened would get its number, and messages would become data. (stderr first: the others report there)
 UNSEEN=""    # set when a question could not be shown
 ( : 3>&2 ) || { exec 2>/dev/null; UNSEEN=1; }
+[ ! /dev/fd/2 -ef /dev/null ] || UNSEEN=1     # (also when it comes like that: claude-kit, install.sh and the env of Ubuntu 26.04 have then replaced a closed one)
 ( : 3>&1 ) 2>/dev/null || exec >/dev/null
 ( : 3<&0 ) 2>/dev/null || exec </dev/null
 trap '' XFSZ 2>/dev/null     # a limit on the size of files (ulimit -f): a write then fails like one on a full disk, and is noticed, instead of killing the shell that writes

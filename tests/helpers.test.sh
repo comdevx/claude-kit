@@ -50,12 +50,18 @@ suite <<<'. "$HELPERS"; rm() { :; }; trap "command rm -rf \"$T\"" EXIT; SYSTEM=(
 assert_eq "a jq in the PATH without jq: the suite fails" "1|1|0" "$WD_RC|$(grep -c 'jq is there' <<<"$WD_OUT")|$(grep -c '^PASS' <<<"$WD_OUT")"
 
 # ---------------------------------------------------------------- as_fast: it must not pass whatever a script does
-suite <<'S'
-. "$HELPERS"; : >"$T/in"
-script() { printf "cat >/dev/null; $1\n" >"$T/s.sh"; as_fast "$2" 2 "$T/s.sh" "$T/in"; }
-script 'exit 2' quick; script 'sleep 0.2; exit 2' waits; script 'perl -e "my \$x; \$x .= length for 1 .. 3000000"; exit 2' works; script 'exit 0' "other code"
+# The two slow ones take four times as long as the job that as_fast compares with, on any machine: one does it four times, one waits three times as long as it took.
+# Once more where each program takes 0.1 s longer to start, as in Git Bash (there it is so anyway): samples of a fixed length passed there.
+for starts in 0 0.1; do case "$starts:${OSTYPE:-}" in 0.1:msys*|0.1:cygwin*) continue ;; esac
+suite STARTS=$starts <<'S'
+. "$HELPERS"; : >"$T/in"; export AS_FAST_JOB
+[ "$STARTS" = 0 ] || { mkdir "$T/slow"; for p in cat dirname perl; do printf '#!/bin/sh\n"%s" %s\nexec "%s" "$@"\n' "$(command -v sleep)" "$STARTS" "$(command -v $p)" >"$T/slow/$p"; chmod +x "$T/slow/$p"; done; PATH="$T/slow:$PATH"; }
+script() { printf 'cat >/dev/null; exec </dev/null >/dev/null; %s\n' "$1" >"$T/s.sh"; as_fast "$2" 2 "$T/s.sh" "$T/in" 5; }
+script 'exit 2' quick; script 'perl -MTime::HiRes=time,sleep -e '\''my $t = time; system(@ARGV); sleep(3 * (time - $t))'\'' "$BASH" -c "$AS_FAST_JOB"; exit 2' waits
+script 'for i in 1 2 3 4; do "$BASH" -c "$AS_FAST_JOB"; done; exit 2' works; script 'exit 0' "other code"
 S
-assert_eq "as_fast: a quick script passes, one that waits, one that works too long and one with another exit code do not" "PASS quick,FAIL waits,FAIL works,FAIL other code," "$(grep -oE '^(PASS|FAIL) (quick|waits|works|other code)' <<<"$WD_OUT" | tr '\n' ,)"
+assert_eq "as_fast, starts take $starts s longer: a quick script passes, one that waits, one that works too long and one with another exit code do not" "PASS quick,FAIL waits,FAIL works,FAIL other code," "$(grep -oE '^(PASS|FAIL) (quick|waits|works|other code)' <<<"$WD_OUT" | tr '\n' ,)"
+done
 
 # ---------------------------------------------------------------- side
 suite KIT_TEST_JOBS=2 <<'S'

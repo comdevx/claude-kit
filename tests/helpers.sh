@@ -181,18 +181,21 @@ slowness() {
   case "$s" in ''|*[!0-9]*|0) s=4 ;; esac; echo "$s"
 }
 
-# as_fast NAME RC SCRIPT INPUT: the script answers this input with RC, and in less than 100 ms on a fast laptop. A time limit alone would measure the
+# as_fast NAME RC SCRIPT INPUT [MOST]: the script answers this input with RC, and in less than 100 ms on a fast laptop. A time limit alone would measure the
 # machine: whatever else it does stretches 50 ms to 400, and how much changes from one second to the next, so a factor measured before is no help.
 # So a job that takes 50 ms on that laptop (it starts the same programs as a guard) runs in turns with the script, and the script may take less than twice as
-# long: a slow or a busy machine slows both. Best of 5 each, as load only ever adds time; up to 25 where 5 are not enough. (Needs perl.)
+# long: a slow or a busy machine slows both. Best of 5 each, as load only ever adds time; up to 25 (or MOST) where 5 are not enough. (Needs perl.)
+# So a wait of a fixed length shows only where programs start fast: a script that slept for 200 ms passed in Git Bash. What has to fail
+# on every machine must be made of the job itself: $AS_FAST_JOB, for "$BASH" -c.
+AS_FAST_JOB='i=$(cat); d=$(cd "$(dirname /tmp)" && pwd); "$BASH" -n -c "a; b"; printf x | perl -e "my \$x = 0; for (1 .. 330000) { \$x += length(qq(a\$_)) if qq(k\$_) =~ /7\$/ } print \$x"'
 as_fast() {
-  local job='i=$(cat); d=$(cd "$(dirname /tmp)" && pwd); "$BASH" -n -c "a; b"; printf x | perl -e "my \$x = 0; for (1 .. 330000) { \$x += length(qq(a\$_)) if qq(k\$_) =~ /7\$/ } print \$x"' rc ms than ok
-  read -r rc ms than ok <<<"$(perl -MTime::HiRes=time -e 'my ($bash, $script, $input, $job) = @ARGV; my ($ms, $than, $rc, $n) = (1e9, 1e9, "none", 0);
+  local rc ms than ok
+  read -r rc ms than ok <<<"$(perl -MTime::HiRes=time -e 'my ($bash, $script, $input, $job, $most) = @ARGV; my ($ms, $than, $rc, $n) = (1e9, 1e9, "none", 0);
     my $run = sub { my $t = time; system(@_); 1000 * (time - $t) };
-    while ($n < 5 or $n < 25 and $ms >= 2 * $than) { $n++;
+    while ($n < 5 or $n < $most and $ms >= 2 * $than) { $n++;
       my $w = $run->("/bin/sh", "-c", "exec \"\$0\" -c \"\$1\" <\"\$2\" >/dev/null", $bash, $job, $input); $than = $w if $w < $than;
       $w = $run->("\"$bash\" \"$script\" <\"$input\" >/dev/null 2>&1"); ($ms, $rc) = ($w, $? >> 8) if $w < $ms }
-    printf "%s %d %d %s", $rc, $ms, $than, $ms < 2 * $than ? "yes" : "no"' "$BASH_BIN" "$3" "$4" "$job")"
+    printf "%s %d %d %s", $rc, $ms, $than, $ms < 2 * $than ? "yes" : "no"' "$BASH_BIN" "$3" "$4" "$AS_FAST_JOB" "${5:-25}")"
   if [ "$rc" = "$2" ] && [ "$ok" = yes ]; then pass "$1"; else fail "$1" "exit code $rc, $ms ms; a job of 50 ms on a fast laptop takes $than ms here"; fi
   echo "# $1: $ms ms for $(wc -c <"$4" | tr -d ' ') bytes, $than ms for the job of 50 ms"
 }

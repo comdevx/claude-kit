@@ -35,7 +35,9 @@
   uninstall could remove the kit home but leave its links and hooks, and an install could empty `settings.json`.
 - Output that cannot be written (closed, a log on a full disk, a pipe that nobody reads) no longer changes what a run
   does: it finishes the work, and the exit code says so. Before, with the bash 3.2 of macOS, an uninstall could then
-  remove the kit home, leave the hooks and links, and lose a skill that you had edited.
+  remove the kit home, leave the hooks and links, and lose a skill that you had edited. A question that goes to a
+  closed stderr or to `/dev/null` counts as "no"; use `--yes` there and, to install, name the profile with
+  `--profile` or `--all`.
 - Uninstall looks at the disk before it removes the kit home. The kit home stays, with exit 1, while a link, a hook, an
   original of yours or an edited item is not taken care of, also when a `settings.json` with kit hooks is not valid JSON.
 - Kit links and hooks are recognised when the kit home has a second path, for example under a symlinked HOME.
